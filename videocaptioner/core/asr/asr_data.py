@@ -11,6 +11,10 @@ from langdetect import LangDetectException, detect
 from ..entities import SubtitleLayoutEnum
 from ..utils.text_utils import is_mainly_cjk
 
+# ASS Dialogue 的 Name 字段，用于标记该行是原文还是译文
+ASS_ROLE_ORIGINAL = "original"
+ASS_ROLE_TRANSLATED = "translated"
+
 # 多语言分词模式(支持词级和字符级语言)
 _WORD_SPLIT_PATTERN = (
     r"[a-zA-Z\u00c0-\u00ff\u0100-\u017f']+"  # 拉丁字符(含扩展)
@@ -361,7 +365,9 @@ class ASRData:
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         )
 
-        dialogue_template = "Dialogue: 0,{},{},{},,0,0,0,,{}\n"
+        # Name 字段标记原文/译文，ASS 渲染时忽略该字段，读取时据此还原，避免布局导致原文译文互换
+        dialogue_template = "Dialogue: 0,{},{},{},{},0,0,0,,{}\n"
+        orig_role, trans_role = ASS_ROLE_ORIGINAL, ASS_ROLE_TRANSLATED
         for seg in self.segments:
             start_time, end_time = seg.to_ass_ts()
             # ASS uses \N for line breaks within dialogue
@@ -373,36 +379,37 @@ class ASRData:
                 if has_translation:
                     # Secondary(原文)先写(渲染在下)，Default(译文)后写(渲染在上)
                     ass_content += dialogue_template.format(
-                        start_time, end_time, "Secondary", original
+                        start_time, end_time, "Secondary", orig_role, original
                     )
                     ass_content += dialogue_template.format(
-                        start_time, end_time, "Default", translated
+                        start_time, end_time, "Default", trans_role, translated
                     )
                 else:
                     ass_content += dialogue_template.format(
-                        start_time, end_time, "Default", original
+                        start_time, end_time, "Default", orig_role, original
                     )
             elif layout == SubtitleLayoutEnum.ORIGINAL_ON_TOP:
                 if has_translation:
                     # Secondary(译文)先写(渲染在下)，Default(原文)后写(渲染在上)
                     ass_content += dialogue_template.format(
-                        start_time, end_time, "Secondary", translated
+                        start_time, end_time, "Secondary", trans_role, translated
                     )
                     ass_content += dialogue_template.format(
-                        start_time, end_time, "Default", original
+                        start_time, end_time, "Default", orig_role, original
                     )
                 else:
                     ass_content += dialogue_template.format(
-                        start_time, end_time, "Default", original
+                        start_time, end_time, "Default", orig_role, original
                     )
             elif layout == SubtitleLayoutEnum.ONLY_ORIGINAL:
                 ass_content += dialogue_template.format(
-                    start_time, end_time, "Default", original
+                    start_time, end_time, "Default", orig_role, original
                 )
             else:  # ONLY_TRANSLATE
                 text = translated if has_translation else original
                 ass_content += dialogue_template.format(
-                    start_time, end_time, "Default", text
+                    start_time, end_time, "Default",
+                    trans_role if has_translation else orig_role, text,
                 )
 
         if save_path:
@@ -790,7 +797,7 @@ class ASRData:
         """
         segments = []
         ass_time_pattern = re.compile(
-            r"Dialogue: \d+,(\d+:\d{2}:\d{2}\.\d{2}),(\d+:\d{2}:\d{2}\.\d{2}),(.*?),.*?,\d+,\d+,\d+,.*?,(.*?)$"
+            r"Dialogue: \d+,(\d+:\d{2}:\d{2}\.\d{2}),(\d+:\d{2}:\d{2}\.\d{2}),(.*?),(.*?),\d+,\d+,\d+,.*?,(.*?)$"
         )
 
         def parse_ass_time(time_str: str) -> int:
@@ -817,7 +824,8 @@ class ASRData:
                     start_time = parse_ass_time(match.group(1))
                     end_time = parse_ass_time(match.group(2))
                     style = match.group(3).strip()
-                    text = match.group(4)
+                    role = match.group(4).strip()
+                    text = match.group(5)
 
                     text = re.sub(r"\{[^}]*\}", "", text)
                     text = text.replace("\\N", "\n")
@@ -827,10 +835,14 @@ class ASRData:
                         continue
 
                     if has_translation:
+                        # 优先使用 Name 字段标记的角色；旧文件无标记时按样式判断（Default=原文）
+                        if role in (ASS_ROLE_ORIGINAL, ASS_ROLE_TRANSLATED):
+                            is_original = role == ASS_ROLE_ORIGINAL
+                        else:
+                            is_original = style == "Default"
                         time_key = f"{start_time}-{end_time}"
                         if time_key in temp_segments:
-                            # Default style = original text, Secondary = translated
-                            if style == "Default":
+                            if is_original:
                                 temp_segments[time_key].text = text
                             else:
                                 temp_segments[time_key].translated_text = text
@@ -840,7 +852,7 @@ class ASRData:
                             segment = ASRDataSeg(
                                 text="", start_time=start_time, end_time=end_time
                             )
-                            if style == "Default":
+                            if is_original:
                                 segment.text = text
                             else:
                                 segment.translated_text = text

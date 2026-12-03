@@ -352,6 +352,33 @@ class TestRemovePunctuationEdgeCases:
 class TestFormatConversionEdgeCases:
     """测试格式转换边缘情况"""
 
+    @pytest.mark.parametrize("layout_name", ["TRANSLATE_ON_TOP", "ORIGINAL_ON_TOP"])
+    def test_ass_round_trip_keeps_original_and_translation(self, layout_name):
+        """保存为 ASS 再读取时，原文/译文不能因布局而互换"""
+        from videocaptioner.core.entities import SubtitleLayoutEnum
+
+        layout = SubtitleLayoutEnum[layout_name]
+        asr_data = ASRData([ASRDataSeg("Hello", 0, 1000, translated_text="你好")])
+
+        loaded = ASRData.from_ass(asr_data.to_ass(layout=layout))
+
+        assert loaded.segments[0].text == "Hello"
+        assert loaded.segments[0].translated_text == "你好"
+
+    def test_ass_without_role_tags_falls_back_to_style(self):
+        """旧版 ASS（无 Name 标记）仍按 Default=原文 读取"""
+        ass = (
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Secondary,,0,0,0,,你好\n"
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello\n"
+        )
+
+        loaded = ASRData.from_ass(ass)
+
+        assert loaded.segments[0].text == "Hello"
+        assert loaded.segments[0].translated_text == "你好"
+
     def test_srt_layout_modes_all(self):
         """测试所有SRT布局模式"""
         from videocaptioner.core.entities import SubtitleLayoutEnum
