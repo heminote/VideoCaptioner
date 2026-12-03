@@ -27,13 +27,20 @@ from videocaptioner.core.constant import (
     INFOBAR_DURATION_SUCCESS,
     INFOBAR_DURATION_WARNING,
 )
-from videocaptioner.core.entities import LLMServiceEnum, TranscribeModelEnum, TranslatorServiceEnum
+from videocaptioner.core.entities import (
+    LLMServiceEnum,
+    TranscribeModelEnum,
+    TranslatorServiceEnum,
+    VideoEncoderEnum,
+)
 from videocaptioner.core.llm import check_whisper_connection
 from videocaptioner.core.llm.check_llm import check_llm_connection, get_available_models
 from videocaptioner.core.utils.cache import disable_cache, enable_cache
+from videocaptioner.core.utils.hw_encoder import list_nvidia_gpus
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
 from videocaptioner.ui.components.EditComboBoxSettingCard import EditComboBoxSettingCard
+from videocaptioner.ui.components.GpuSettingCard import GpuSettingCard
 from videocaptioner.ui.components.LineEditSettingCard import LineEditSettingCard
 from videocaptioner.ui.components.SpinBoxSettingCard import DoubleSpinBoxSettingCard
 
@@ -157,6 +164,24 @@ class SettingInterface(ScrollArea):
             texts=[quality.value for quality in cfg.video_quality.validator.options],  # type: ignore
             parent=self.subtitleGroup,
         )
+        self.videoEncoderCard = ComboBoxSettingCard(
+            cfg.video_encoder,
+            FIF.DEVELOPER_TOOLS,
+            self.tr("视频编码器"),
+            self.tr("硬字幕合成使用的编码器。自动：NVENC 可用时使用显卡编码，否则使用 CPU；显卡编码失败会自动改用 CPU"),
+            texts=[encoder.value for encoder in cfg.video_encoder.validator.options],  # type: ignore
+            parent=self.subtitleGroup,
+        )
+        self.encoderGpuCard = GpuSettingCard(
+            cfg.encoder_gpu,
+            FIF.IOT,
+            self.tr("编码使用的 GPU"),
+            list_nvidia_gpus(),
+            self.tr("多显卡时指定 NVENC 编码和解码使用的显卡"),
+            auto_text=self.tr("自动"),
+            parent=self.subtitleGroup,
+        )
+        self.encoderGpuCard.setVisible(cfg.video_encoder.value != VideoEncoderEnum.CPU)
 
         # 保存配置卡片
         self.savePathCard = PushSettingCard(
@@ -246,6 +271,8 @@ class SettingInterface(ScrollArea):
         self.subtitleGroup.addSettingCard(self.needVideoCard)
         self.subtitleGroup.addSettingCard(self.softSubtitleCard)
         self.subtitleGroup.addSettingCard(self.videoQualityCard)
+        self.subtitleGroup.addSettingCard(self.videoEncoderCard)
+        self.subtitleGroup.addSettingCard(self.encoderGpuCard)
 
         self.saveGroup.addSettingCard(self.savePathCard)
         self.saveGroup.addSettingCard(self.cacheEnabledCard)
@@ -675,6 +702,11 @@ class SettingInterface(ScrollArea):
             self.llmTemperatureCard.setEnabled
         )
 
+        # 视频编码器切换
+        self.videoEncoderCard.comboBox.currentTextChanged.connect(
+            self.__onVideoEncoderChanged
+        )
+
         # 检查 Whisper 连接
         self.checkWhisperConnectionCard.clicked.connect(self.checkWhisperConnection)
 
@@ -849,6 +881,12 @@ class SettingInterface(ScrollArea):
 
     def checkUpdate(self):
         webbrowser.open(RELEASE_URL)
+
+    def __onVideoEncoderChanged(self, text: str):
+        """仅在可能使用 NVENC 时显示 GPU 选择"""
+        self.encoderGpuCard.setVisible(text != VideoEncoderEnum.CPU.value)
+        self.subtitleGroup.adjustSize()
+        self.expandLayout.update()
 
     def __onLLMServiceChanged(self, service):
         """处理LLM服务切换事件"""

@@ -1,3 +1,4 @@
+import functools
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ from ..entities import (
     AudioStreamInfo,
     SubtitleLayoutEnum,
     SubtitleRenderModeEnum,
+    VideoEncoderEnum,
     VideoInfo,
 )
 from ..subtitle.ass_renderer import render_ass_video
@@ -128,8 +130,9 @@ def video2audio(input_file: str, output: str = "", audio_track_index: int = 0) -
         return False
 
 
+@functools.lru_cache(maxsize=None)
 def check_cuda_available() -> bool:
-    """Check if CUDA hardware acceleration is available via FFmpeg."""
+    """Check if CUDA hardware acceleration is available via FFmpeg (cached per process)."""
     try:
         # 首先检查ffmpeg是否支持cuda
         result = subprocess.run(
@@ -536,6 +539,8 @@ def add_subtitles_with_style(
     crf: int = 23,
     preset: PresetType = "medium",
     progress_callback: Optional[Callable] = None,
+    video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
+    encoder_gpu: int = -1,
 ) -> None:
     """
     根据渲染模式选择合成方式
@@ -551,6 +556,8 @@ def add_subtitles_with_style(
         crf: 视频质量
         preset: FFmpeg 编码预设
         progress_callback: 进度回调
+        video_encoder: 视频编码器
+        encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
     """
 
     if render_mode == SubtitleRenderModeEnum.ROUNDED_BG:
@@ -564,6 +571,8 @@ def add_subtitles_with_style(
             crf=crf,
             preset=preset,
             progress_callback=progress_callback,
+            video_encoder=video_encoder,
+            encoder_gpu=encoder_gpu,
         )
     else:
         # ASS 样式模式
@@ -576,4 +585,6 @@ def add_subtitles_with_style(
             crf=crf,
             preset=preset,
             progress_callback=progress_callback,
+            video_encoder=video_encoder,
+            encoder_gpu=encoder_gpu,
         )

@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, Callable, Optional, Tuple
 from PIL import Image
 
 from videocaptioner.config import CACHE_PATH, FONTS_PATH, RESOURCE_PATH
-from videocaptioner.core.entities import SubtitleLayoutEnum
+from videocaptioner.core.entities import SubtitleLayoutEnum, VideoEncoderEnum
+from videocaptioner.core.utils.hw_encoder import (
+    build_hwaccel_args,
+    build_video_encode_args,
+    resolve_encoder,
+    run_with_cpu_fallback,
+)
 from videocaptioner.core.utils.logger import setup_logger
 
 from .ass_utils import auto_wrap_ass_file
@@ -251,6 +257,8 @@ def render_ass_video(
     preset: str = "medium",
     progress_callback: Optional[Callable] = None,
     reference_height: int = 720,
+    video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
+    encoder_gpu: int = -1,
 ) -> None:
     """
     渲染 ASS 样式字幕到视频（硬字幕）
@@ -265,6 +273,8 @@ def render_ass_video(
         preset: FFmpeg 编码预设
         progress_callback: 进度回调 (progress: str, message: str) -> None
         reference_height: 参考高度（固定720P）
+        video_encoder: 视频编码器（AUTO/NVENC 不可用或失败时回退 CPU）
+        encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
     """
     # 检查字幕数据是否为空
     if not asr_data or not asr_data.segments:
@@ -300,10 +310,7 @@ def render_ass_video(
         subtitle_path_escaped = Path(processed_subtitle).as_posix().replace(":", r"\:")
 
         # 构建 FFmpeg Command
-        vcodec = "libx264"
-        if Path(output_path).suffix.lower() == ".webm":
-            vcodec = "libvpx-vp9"
-            logger.debug("WebM format, using libvpx-vp9")
+        is_webm = Path(output_path).suffix.lower() == ".webm"
 
         # 添加内置字体目录支持
         fonts_dir_escaped = FONTS_PATH.as_posix().replace(":", r"\:")
@@ -311,113 +318,111 @@ def render_ass_video(
         # 统一使用 ass 滤镜
         vf = f"ass='{subtitle_path_escaped}':fontsdir='{fonts_dir_escaped}'"
 
-        # 检查 CUDA 是否可用
-        use_cuda = _check_cuda_available()
-        cmd = ["ffmpeg"]
-        if use_cuda:
-            logger.debug("Using CUDA acceleration")
-            cmd.extend(["-hwaccel", "cuda"])
+        if is_webm:
+            # WebM 需要 VP9，NVENC 不适用
+            encoder = VideoEncoderEnum.CPU
+        else:
+            encoder = resolve_encoder(video_encoder, encoder_gpu)
 
-        cmd.extend(
-            [
-                "-i",
-                video_path,
-                "-acodec",
-                "copy",
-                "-vcodec",
-                vcodec,
-                "-crf",
-                str(crf),
-                "-preset",
-                preset,
-                "-vf",
-                vf,
-                "-y",
-                output_path,
-            ]
-        )
+        def _encode(enc: VideoEncoderEnum) -> None:
+            cmd = ["ffmpeg"]
+            cmd += build_hwaccel_args(enc, encoder_gpu, cuda_decode=_check_cuda_available())
+            cmd += ["-i", video_path, "-acodec", "copy"]
+            if is_webm:
+                logger.debug("WebM format, using libvpx-vp9")
+                cmd += ["-vcodec", "libvpx-vp9", "-crf", str(crf), "-preset", preset]
+            else:
+                cmd += build_video_encode_args(enc, crf, preset, encoder_gpu)
+            cmd += ["-vf", vf, "-y", output_path]
+            logger.info(f"Video encoder: {enc.value}")
+            _run_ffmpeg_with_progress(cmd, progress_callback)
 
-        cmd_str = subprocess.list2cmdline(cmd)
-        logger.debug(f"FFmpeg ASS render cmd: {cmd_str}")
-
-        # 执行 FFmpeg
-        process = None
-        try:
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=(
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-                ),
-            )
-
-            # 实时Reading输出并调用回调
-            total_duration = None
-            current_time = 0
-
-            while True:
-                output_line = process.stderr.readline()
-                if not output_line or (process.poll() is not None):
-                    break
-                if not progress_callback:
-                    continue
-
-                # 解析总时长
-                if total_duration is None:
-                    duration_match = re.search(
-                        r"Duration: (\d{2}):(\d{2}):(\d{2}\.\d{2})", output_line
-                    )
-                    if duration_match:
-                        h, m, s = map(float, duration_match.groups())
-                        total_duration = h * 3600 + m * 60 + s
-
-                # 解析当前处理时间
-                time_match = re.search(
-                    r"time=(\d{2}):(\d{2}):(\d{2}\.\d{2})", output_line
-                )
-                if time_match:
-                    h, m, s = map(float, time_match.groups())
-                    current_time = h * 3600 + m * 60 + s
-
-                # 计算进度百分比
-                if total_duration:
-                    progress = (current_time / total_duration) * 100
-                    progress_callback(f"{round(progress)}", "正在合成")
-
-            if progress_callback:
-                progress_callback("100", "合成完成")
-
-            # 检查Return code
-            return_code = process.wait()
-            if return_code != 0:
-                error_info = process.stderr.read()
-                logger.error("FFmpeg ASS rendering failed")
-                logger.error(f"Return code: {return_code}")
-                logger.error(f"Command: {cmd_str}")
-                if error_info:
-                    logger.error(f"Error output: {error_info}")
-                raise Exception(f"FFmpeg Return code: {return_code}")
-
-            logger.debug("ASS subtitle rendering complete")
-
-        except subprocess.SubprocessError as e:
-            logger.error("FFmpeg process error")
-            logger.error(f"Error: {str(e)}")
-            if process and process.poll() is None:
-                process.kill()
-            raise
-        except Exception as e:
-            logger.error(f"ASS subtitle rendering error: {str(e)}")
-            if process and process.poll() is None:
-                process.kill()
-            raise
+        run_with_cpu_fallback(encoder, _encode)
+        logger.debug("ASS subtitle rendering complete")
 
     finally:
         # 清理临时文件
         Path(temp_ass_path).unlink(missing_ok=True)
         if processed_subtitle != temp_ass_path:
             Path(processed_subtitle).unlink(missing_ok=True)
+
+
+def _run_ffmpeg_with_progress(cmd: list, progress_callback: Optional[Callable]) -> None:
+    """运行 FFmpeg 并解析 stderr 中的进度"""
+    cmd_str = subprocess.list2cmdline(cmd)
+    logger.debug(f"FFmpeg ASS render cmd: {cmd_str}")
+
+    process = None
+    try:
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=(
+                getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            ),
+        )
+        assert process.stderr is not None
+
+        # 实时Reading输出并调用回调
+        total_duration = None
+        current_time = 0
+        stderr_tail: list = []
+
+        while True:
+            output_line = process.stderr.readline()
+            if not output_line or (process.poll() is not None):
+                break
+            stderr_tail.append(output_line)
+            stderr_tail = stderr_tail[-30:]
+            if not progress_callback:
+                continue
+
+            # 解析总时长
+            if total_duration is None:
+                duration_match = re.search(
+                    r"Duration: (\d{2}):(\d{2}):(\d{2}\.\d{2})", output_line
+                )
+                if duration_match:
+                    h, m, s = map(float, duration_match.groups())
+                    total_duration = h * 3600 + m * 60 + s
+
+            # 解析当前处理时间
+            time_match = re.search(r"time=(\d{2}):(\d{2}):(\d{2}\.\d{2})", output_line)
+            if time_match:
+                h, m, s = map(float, time_match.groups())
+                current_time = h * 3600 + m * 60 + s
+
+            # 计算进度百分比
+            if total_duration:
+                progress = (current_time / total_duration) * 100
+                progress_callback(f"{round(progress)}", "正在合成")
+
+        # 检查Return code
+        return_code = process.wait()
+        if return_code != 0:
+            error_info = "".join(stderr_tail) + process.stderr.read()
+            logger.error("FFmpeg ASS rendering failed")
+            logger.error(f"Return code: {return_code}")
+            logger.error(f"Command: {cmd_str}")
+            if error_info:
+                logger.error(f"Error output: {error_info}")
+            raise Exception(f"FFmpeg Return code: {return_code}")
+
+        if progress_callback:
+            progress_callback("100", "合成完成")
+
+    except subprocess.SubprocessError as e:
+        logger.error("FFmpeg process error")
+        logger.error(f"Error: {str(e)}")
+        if process and process.poll() is None:
+            process.kill()
+        raise
+    except Exception as e:
+        logger.error(f"ASS subtitle rendering error: {str(e)}")
+        if process and process.poll() is None:
+            process.kill()
+        raise

@@ -10,7 +10,14 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 from PIL import Image, ImageDraw
 
-from videocaptioner.core.entities import SubtitleLayoutEnum
+from videocaptioner.core.entities import SubtitleLayoutEnum, VideoEncoderEnum
+from videocaptioner.core.utils.hw_encoder import (
+    INTERMEDIATE_NVENC_CQ,
+    build_hwaccel_args,
+    build_video_encode_args,
+    resolve_encoder,
+    run_with_cpu_fallback,
+)
 from videocaptioner.core.utils.logger import setup_logger
 
 from .font_utils import FontType, get_font
@@ -275,6 +282,8 @@ def render_rounded_video(
     preset: str = "medium",
     progress_callback: Optional[Callable] = None,
     reference_height: int = 720,
+    video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
+    encoder_gpu: int = -1,
 ) -> None:
     """
     渲染圆角背景字幕到视频（分批overlay方案）
@@ -292,6 +301,8 @@ def render_rounded_video(
         preset: FFmpeg编码预设
         progress_callback: 进度回调 (progress: int, message: str)
         reference_height: 参考高度（固定720P）
+        video_encoder: 视频编码器（AUTO/NVENC 不可用或失败时回退 CPU）
+        encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
     """
     # 检查字幕数据
     if not asr_data or not asr_data.segments:
@@ -372,91 +383,137 @@ def render_rounded_video(
             raise ValueError("No valid subtitle images generated")
 
         # 步骤2: 分批overlay到视频 (30-100%)
-        logger.debug("Overlaying subtitle batches onto video")
-        BATCH_SIZE = 50
-        current_video = video_path
-        total_batches = (len(subtitle_frames) + BATCH_SIZE - 1) // BATCH_SIZE
+        if Path(output_path).suffix.lower() == ".webm":
+            encoder = VideoEncoderEnum.CPU
+        else:
+            encoder = resolve_encoder(video_encoder, encoder_gpu)
 
-        for batch_idx in range(total_batches):
-            start_idx = batch_idx * BATCH_SIZE
-            end_idx = min((batch_idx + 1) * BATCH_SIZE, len(subtitle_frames))
-            batch_frames = subtitle_frames[start_idx:end_idx]
-
-            # 构建overlay滤镜链
-            input_args = ["-i", current_video]
-            filter_parts = []
-
-            for local_idx, (start, end, png_path) in enumerate(batch_frames):
-                input_args.extend(["-i", str(png_path)])
-                prev = f"[v{local_idx}]" if local_idx > 0 else "[0:v]"
-                curr = f"[{local_idx + 1}:v]"
-                out = f"[v{local_idx + 1}]"
-                filter_parts.append(
-                    f"{prev}{curr}overlay=0:0:enable='between(t,{start},{end})'{out}"
-                )
-
-            filter_complex = ";".join(filter_parts)
-            final_output = f"[v{len(batch_frames)}]"
-
-            # 判断是否是最后一批
-            is_last_batch = batch_idx == total_batches - 1
-            batch_output = (
-                output_path if is_last_batch else temp_path / f"batch_{batch_idx:03d}.mp4"
-            )
-
-            logger.debug(f"Processing batch {batch_idx + 1}/{total_batches}（{len(batch_frames)}个字幕）")
-            # 构建 ffmpeg Command
-            # -t 参数强制保持原视频时长，防止因 overlay ended而截断视频
-            cmd = [
-                "ffmpeg",
-                "-y",
-                *input_args,
-                "-filter_complex",
-                filter_complex,
-                "-map",
-                final_output,
-                "-map",
-                "0:a?",
-                "-t",
-                str(video_duration),  # 强制保持原视频时长
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast" if not is_last_batch else preset,
-                "-crf",
-                "0" if not is_last_batch else str(crf),
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "copy",
-                str(batch_output),
-            ]
-
-            if batch_idx == 0 or is_last_batch:
-                cmd_str = subprocess.list2cmdline(cmd)
-                logger.debug(f"FFmpeg cmd: {cmd_str}")
-
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=(
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-                ),
-            )
-
-            if result.returncode != 0:
-                logger.error(f"批次 {batch_idx + 1} 失败: {result.stderr}")
-                raise RuntimeError(f"Subtitle processing failed（批次 {batch_idx + 1}）")
-
-            # 更新进度 (30-100%)
-            if progress_callback:
-                progress = 30 + int((batch_idx + 1) / total_batches * 70)
-                progress_callback(progress, f"合成视频 {batch_idx + 1}/{total_batches}")
-
-            # 更新当前视频
-            current_video = str(batch_output)
+        run_with_cpu_fallback(
+            encoder,
+            lambda enc: _overlay_batches(
+                video_path,
+                output_path,
+                subtitle_frames,
+                temp_path,
+                video_duration,
+                enc,
+                encoder_gpu,
+                crf,
+                preset,
+                progress_callback,
+            ),
+        )
 
         logger.debug("Video synthesis complete")
+
+
+def _overlay_batches(
+    video_path: str,
+    output_path: str,
+    subtitle_frames: List[Tuple[float, float, Path]],
+    temp_path: Path,
+    video_duration: float,
+    encoder: VideoEncoderEnum,
+    encoder_gpu: int,
+    crf: int,
+    preset: str,
+    progress_callback: Optional[Callable],
+) -> None:
+    """分批将字幕 PNG overlay 到视频上"""
+    logger.debug(f"Overlaying subtitle batches onto video (encoder: {encoder.value})")
+    logger.info(f"Video encoder: {encoder.value}")
+    BATCH_SIZE = 50
+    current_video = video_path
+    total_batches = (len(subtitle_frames) + BATCH_SIZE - 1) // BATCH_SIZE
+
+    for batch_idx in range(total_batches):
+        start_idx = batch_idx * BATCH_SIZE
+        end_idx = min((batch_idx + 1) * BATCH_SIZE, len(subtitle_frames))
+        batch_frames = subtitle_frames[start_idx:end_idx]
+
+        # 构建overlay滤镜链
+        input_args = ["-i", current_video]
+        filter_parts = []
+
+        for local_idx, (start, end, png_path) in enumerate(batch_frames):
+            input_args.extend(["-i", str(png_path)])
+            prev = f"[v{local_idx}]" if local_idx > 0 else "[0:v]"
+            curr = f"[{local_idx + 1}:v]"
+            out = f"[v{local_idx + 1}]"
+            filter_parts.append(
+                f"{prev}{curr}overlay=0:0:enable='between(t,{start},{end})'{out}"
+            )
+
+        filter_complex = ";".join(filter_parts)
+        final_output = f"[v{len(batch_frames)}]"
+
+        # 判断是否是最后一批
+        is_last_batch = batch_idx == total_batches - 1
+        batch_output = (
+            output_path if is_last_batch else temp_path / f"batch_{batch_idx:03d}.mp4"
+        )
+
+        # 中间批次: CPU 用无损 x264，NVENC 用近无损 CQ
+        if encoder == VideoEncoderEnum.NVENC:
+            if is_last_batch:
+                video_args = build_video_encode_args(encoder, crf, preset, encoder_gpu)
+            else:
+                video_args = build_video_encode_args(
+                    encoder, crf, "ultrafast", encoder_gpu, nvenc_cq=INTERMEDIATE_NVENC_CQ
+                )
+        else:
+            video_args = [
+                "-c:v", "libx264",
+                "-preset", "ultrafast" if not is_last_batch else preset,
+                "-crf", "0" if not is_last_batch else str(crf),
+                "-pix_fmt", "yuv420p",
+            ]
+
+        logger.debug(f"Processing batch {batch_idx + 1}/{total_batches}（{len(batch_frames)}个字幕）")
+        # 构建 ffmpeg Command
+        # -t 参数强制保持原视频时长，防止因 overlay ended而截断视频
+        cmd = [
+            "ffmpeg",
+            "-y",
+            *build_hwaccel_args(encoder, encoder_gpu),
+            *input_args,
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            final_output,
+            "-map",
+            "0:a?",
+            "-t",
+            str(video_duration),  # 强制保持原视频时长
+            *video_args,
+            "-c:a",
+            "copy",
+            str(batch_output),
+        ]
+
+        if batch_idx == 0 or is_last_batch:
+            cmd_str = subprocess.list2cmdline(cmd)
+            logger.debug(f"FFmpeg cmd: {cmd_str}")
+
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=(
+                getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            ),
+        )
+
+        if result.returncode != 0:
+            logger.error(f"批次 {batch_idx + 1} 失败: {result.stderr}")
+            raise RuntimeError(f"Subtitle processing failed（批次 {batch_idx + 1}）")
+
+        # 更新进度 (30-100%)
+        if progress_callback:
+            progress = 30 + int((batch_idx + 1) / total_batches * 70)
+            progress_callback(progress, f"合成视频 {batch_idx + 1}/{total_batches}")
+
+        # 更新当前视频
+        current_video = str(batch_output)

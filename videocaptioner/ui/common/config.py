@@ -29,6 +29,7 @@ from videocaptioner.core.entities import (
     TranscribeOutputFormatEnum,
     TranslatorServiceEnum,
     VadMethodEnum,
+    VideoEncoderEnum,
     VideoQualityEnum,
     WhisperModelEnum,
 )
@@ -257,6 +258,15 @@ class Config(QConfig):
         OptionsValidator(VideoQualityEnum),
         EnumSerializer(VideoQualityEnum),
     )
+    video_encoder = OptionsConfigItem(
+        "Video",
+        "VideoEncoder",
+        VideoEncoderEnum.AUTO,
+        OptionsValidator(VideoEncoderEnum),
+        EnumSerializer(VideoEncoderEnum),
+    )
+    # -1 表示自动
+    encoder_gpu = RangeConfigItem("Video", "EncoderGPU", -1, RangeValidator(-1, 15))
     use_subtitle_style = ConfigItem("Video", "UseSubtitleStyle", False, BoolValidator())
 
     # ------------------- 字幕样式配置 -------------------

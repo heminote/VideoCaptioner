@@ -168,6 +168,14 @@ class SubtitleRenderModeEnum(Enum):
     ROUNDED_BG = "圆角背景"  # Pillow 圆角矩形背景
 
 
+class VideoEncoderEnum(Enum):
+    """视频编码器"""
+
+    AUTO = "自动"  # 可用时使用 NVENC，否则回退 CPU
+    CPU = "CPU (libx264)"
+    NVENC = "NVIDIA NVENC (h264_nvenc)"
+
+
 class VideoQualityEnum(Enum):
     """视频合成质量"""
 
@@ -703,6 +711,9 @@ class SynthesisConfig:
     render_mode: SubtitleRenderModeEnum = SubtitleRenderModeEnum.ASS_STYLE
     video_quality: VideoQualityEnum = VideoQualityEnum.MEDIUM
     subtitle_layout: SubtitleLayoutEnum = SubtitleLayoutEnum.ORIGINAL_ON_TOP
+    # 硬字幕编码器与 NVENC 使用的 GPU（-1 表示自动）
+    video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU
+    encoder_gpu: int = -1
     # 字幕样式配置
     ass_style: str = ""  # ASS 样式字符串
     rounded_style: Optional[dict] = None  # 圆角背景样式配置
@@ -718,6 +729,9 @@ class SynthesisConfig:
             lines.append(f"Video Quality: {self.video_quality.value}")
             lines.append(f"  CRF: {self.video_quality.get_crf()}")
             lines.append(f"  Preset: {self.video_quality.get_preset()}")
+            if not self.soft_subtitle:
+                gpu = "Auto" if self.encoder_gpu < 0 else str(self.encoder_gpu)
+                lines.append(f"Encoder: {self.video_encoder.value} (GPU: {gpu})")
         lines.append("=" * 44)
         return "\n".join(lines)
 
