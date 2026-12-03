@@ -30,6 +30,10 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 
 # 区域最小边长（像素），保证模糊滤镜与 yuv420p 可用
 MIN_REGION_PX = 16
 
+# 合成输出不继承源视频的元数据：全局/轨道标签与章节。
+# 章节不受 -ss/-t 截取影响，继承后会使输出容器时长仍为原视频时长。
+CLEAN_METADATA_ARGS = ["-map_metadata", "-1", "-map_chapters", "-1"]
+
 
 @dataclass
 class PixelRect:

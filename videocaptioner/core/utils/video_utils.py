@@ -28,6 +28,7 @@ from ..utils.hw_encoder import (
 )
 from ..utils.logger import setup_logger
 from ..utils.video_filters import (
+    CLEAN_METADATA_ARGS,
     build_area_graph,
     probe_display_size,
     trim_asr_data,
@@ -260,7 +261,7 @@ def add_subtitles(
                         cmd += ["-vf", area_graph]
                     cmd += build_video_encode_args(enc, crf, preset, encoder_gpu)
                     logger.info(f"Soft subtitle re-encode, video encoder: {enc.value}")
-                cmd += ["-c:a", "copy", "-c:s", "mov_text", "-y", output]
+                cmd += CLEAN_METADATA_ARGS + ["-c:a", "copy", "-c:s", "mov_text", "-y", output]
                 return cmd
 
             def _run_soft(enc: Optional[VideoEncoderEnum]) -> None:
@@ -331,6 +332,7 @@ def add_subtitles(
                     preset,
                     "-vf",
                     vf,
+                    *CLEAN_METADATA_ARGS,
                     "-y",
                     output,
                 ]

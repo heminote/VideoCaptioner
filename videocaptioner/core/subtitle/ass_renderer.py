@@ -24,6 +24,7 @@ from videocaptioner.core.utils.hw_encoder import (
 )
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.video_filters import (
+    CLEAN_METADATA_ARGS,
     build_area_graph,
     output_size,
     probe_display_size,
@@ -382,7 +383,7 @@ def render_ass_video(
                 cmd += ["-vcodec", "libvpx-vp9", "-crf", str(crf), "-preset", preset]
             else:
                 cmd += build_video_encode_args(enc, crf, preset, encoder_gpu)
-            cmd += ["-vf", vf, "-y", output_path]
+            cmd += CLEAN_METADATA_ARGS + ["-vf", vf, "-y", output_path]
             logger.info(f"Video encoder: {enc.value}")
             _run_ffmpeg_with_progress(cmd, progress_callback, total_duration)
 

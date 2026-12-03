@@ -25,6 +25,7 @@ from videocaptioner.core.utils.hw_encoder import (
 )
 from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.video_filters import (
+    CLEAN_METADATA_ARGS,
     build_area_graph,
     output_size,
     probe_display_size,
@@ -403,7 +404,7 @@ def render_rounded_video(
                 preset,
                 progress_callback,
                 area_graph,
-                trim_input_args(trim),
+                trim,
             ),
         )
 
@@ -459,9 +460,10 @@ def _overlay_batches(
     preset: str,
     progress_callback: Optional[Callable],
     area_graph: str = "",
-    trim_args: Optional[List[str]] = None,
+    trim: Optional[VideoTrim] = None,
 ) -> None:
     """分批将字幕 PNG overlay 到视频上（片段截取与画面区域只在第一批应用）"""
+    trim_args = trim_input_args(trim)
     logger.debug(f"Overlaying subtitle batches onto video (encoder: {encoder.value})")
     logger.info(f"Video encoder: {encoder.value}")
     BATCH_SIZE = 50
@@ -538,6 +540,7 @@ def _overlay_batches(
             *video_args,
             "-c:a",
             "copy",
+            *CLEAN_METADATA_ARGS,
             str(batch_output),
         ]
 

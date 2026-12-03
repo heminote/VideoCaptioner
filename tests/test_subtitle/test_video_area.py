@@ -219,6 +219,66 @@ def long_video(tmp_path):
     return video
 
 
+@pytest.fixture
+def chaptered_video(tmp_path, long_video):
+    """6 秒视频 + 3 个章节 + 全局/轨道标签，模拟 YouTube 下载的视频"""
+    meta = tmp_path / "chapters.txt"
+    meta.write_text(
+        ";FFMETADATA1\n"
+        + "".join(
+            f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={i * 2000}\nEND={(i + 1) * 2000}\ntitle=Part {i}\n"
+            for i in range(3)
+        ),
+        encoding="utf-8",
+    )
+    video = tmp_path / "chaptered.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(long_video), "-f", "ffmetadata", "-i", str(meta),
+         "-map", "0", "-map_chapters", "1", "-c", "copy",
+         "-metadata", "title=Source Title", "-metadata", "artist=Source Artist",
+         "-metadata:s:v:0", "handler_name=Source Handler", str(video)],
+        check=True,
+    )
+    return video
+
+
+def _metadata(path) -> dict:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_chapters", "-show_entries",
+         "format=duration:format_tags:stream=codec_type,duration:stream_tags", "-of", "json", str(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return json.loads(out)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("trim", [None, VideoTrim(start_ms=1000, end_ms=3000)])
+@pytest.mark.parametrize("mode", [*SubtitleRenderModeEnum, "soft"])
+def test_output_does_not_inherit_source_metadata(tmp_path, chaptered_video, mode, trim):
+    """输出不继承源视频的标签与章节；回归：章节曾使截取后的容器时长仍为原视频时长"""
+    from videocaptioner.core.utils.video_utils import add_subtitles, add_subtitles_with_style
+
+    out = tmp_path / f"meta_{mode if mode == 'soft' else mode.name}.mp4"
+    if mode == "soft":
+        srt = tmp_path / "s.srt"
+        srt.write_text("1\n00:00:01,500 --> 00:00:02,000\nhello\n", encoding="utf-8")
+        add_subtitles(str(chaptered_video), str(srt), str(out), soft_subtitle=True, trim=trim)
+    else:
+        add_subtitles_with_style(
+            str(chaptered_video), ASRData([ASRDataSeg("hello", 1500, 2000)]), str(out), mode,
+            SubtitleLayoutEnum.ONLY_ORIGINAL, trim=trim,
+        )
+
+    meta = _metadata(out)
+    assert meta.get("chapters", []) == []
+    assert {s["codec_type"] for s in meta["streams"]} <= {"video", "audio", "subtitle"}
+    tags = [meta["format"].get("tags", {})] + [s.get("tags", {}) for s in meta["streams"]]
+    assert not any("Source" in str(v) for tag in tags for v in tag.values())
+    expected = 2.0 if trim else 6.0
+    assert float(meta["format"]["duration"]) == pytest.approx(expected, abs=0.15)
+    assert max(float(s.get("duration", 0)) for s in meta["streams"]) <= expected + 0.2
+
+
 @requires_ffmpeg
 @pytest.mark.parametrize("mode", list(SubtitleRenderModeEnum))
 def test_hard_subtitle_render_trims_video(tmp_path, long_video, mode):
