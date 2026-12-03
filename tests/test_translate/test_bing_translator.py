@@ -1,13 +1,73 @@
-"""Bing Translator integration tests."""
+"""Bing Translator tests."""
 
+import json
 from typing import Dict, List
+from unittest.mock import MagicMock
 
 import pytest
 
 from tests.conftest import assert_translation_quality
 from videocaptioner.core.asr.asr_data import ASRData
 from videocaptioner.core.translate import SubtitleProcessData, TargetLanguage
-from videocaptioner.core.translate.bing_translator import BingTranslator
+from videocaptioner.core.translate.bing_translator import TRANSLATE_ENDPOINT, BingTranslator
+
+
+def _make_translator(response_json=None, status_code=200) -> BingTranslator:
+    translator = BingTranslator(
+        thread_num=1,
+        batch_num=5,
+        target_language=TargetLanguage.SIMPLIFIED_CHINESE,
+        update_callback=None,
+    )
+    response = MagicMock()
+    response.ok = 200 <= status_code < 300
+    response.status_code = status_code
+    response.text = json.dumps(response_json)
+    response.json.return_value = response_json
+    translator.session = MagicMock()
+    translator.session.post.return_value = response
+    return translator
+
+
+def _item(text: str) -> dict:
+    return {"translations": [{"text": text, "to": "zh-Hans"}]}
+
+
+class TestBingTranslatorRequest:
+    """Offline tests for the unauthenticated translatetext endpoint."""
+
+    def test_sends_plain_string_array_and_escapes_markup(self):
+        translator = _make_translator([_item("你好"), _item("如果 a &lt; b &amp; c")])
+        data = [
+            SubtitleProcessData(index=1, original_text="Hello"),
+            SubtitleProcessData(index=2, original_text="if a < b & c"),
+        ]
+
+        result = translator._translate_chunk(data)
+
+        call = translator.session.post.call_args
+        assert call.args[0] == TRANSLATE_ENDPOINT
+        assert call.kwargs["json"] == ["Hello", "if a &lt; b &amp; c"]
+        assert call.kwargs["params"]["to"] == "zh-Hans"
+        assert "authorization" not in call.kwargs["headers"]
+        assert [d.translated_text for d in result] == ["你好", "如果 a < b & c"]
+
+    def test_http_error_raises_instead_of_returning_empty(self):
+        translator = _make_translator({"error": "nope"}, status_code=429)
+        data = [SubtitleProcessData(index=1, original_text="Hello")]
+
+        with pytest.raises(RuntimeError, match="HTTP 429"):
+            translator._translate_chunk(data)
+
+    def test_result_count_mismatch_raises(self):
+        translator = _make_translator([_item("你好")])
+        data = [
+            SubtitleProcessData(index=1, original_text="Hello"),
+            SubtitleProcessData(index=2, original_text="World"),
+        ]
+
+        with pytest.raises(RuntimeError, match="expected 2"):
+            translator._translate_chunk(data)
 
 
 @pytest.mark.integration

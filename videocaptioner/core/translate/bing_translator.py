@@ -1,5 +1,6 @@
-"""Bing 翻译器"""
+"""Bing 翻译器（Microsoft Edge 免费翻译接口）"""
 
+import html
 from typing import Callable, List, Optional
 
 import requests
@@ -8,6 +9,11 @@ from videocaptioner.core.entities import SubtitleProcessData
 from videocaptioner.core.translate.base import BaseTranslator, logger
 from videocaptioner.core.translate.types import TargetLanguage, get_language_code
 from videocaptioner.core.utils.cache import generate_cache_key
+
+# 旧的 edge.microsoft.com/translate/auth + api-edge.cognitive.microsofttranslator.com
+# 流程已于 2026-07 被微软下线（auth 返回 404）。新接口无需鉴权，请求体为纯字符串数组。
+TRANSLATE_ENDPOINT = "https://edge.microsoft.com/translate/translatetext"
+MAX_TEXT_LENGTH = 5000
 
 
 class BingTranslator(BaseTranslator):
@@ -28,74 +34,51 @@ class BingTranslator(BaseTranslator):
         )
         self.timeout = 20
         self.session = requests.Session()
-        self.auth_endpoint = "https://edge.microsoft.com/translate/auth"
-        self.translate_endpoint = (
-            "https://api-edge.cognitive.microsofttranslator.com/translate"
-        )
-
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
         }
-        self._init_session()
-
-    def _init_session(self):
-        """初始化会话，获取必要的token"""
-        try:
-            response = self.session.get(self.auth_endpoint, timeout=self.timeout)
-            response.raise_for_status()
-            self.auth_token = response.text
-            self.headers["authorization"] = f"Bearer {self.auth_token}"
-        except Exception as e:
-            logger.error(f"Failed to init Bing session: {str(e)}")
-            raise RuntimeError(f"Failed to init Bing session: {str(e)}")
 
     def _translate_chunk(
         self, subtitle_chunk: List[SubtitleProcessData]
     ) -> List[SubtitleProcessData]:
         """翻译字幕块"""
-        target_lang = get_language_code(self.target_language, "bing")
+        if not subtitle_chunk:
+            return subtitle_chunk
 
-        # 准备批量翻译的数据
-        texts_to_translate = [
-            {"Text": data.original_text[:5000]} for data in subtitle_chunk
+        target_lang = get_language_code(self.target_language, "bing")
+        # 接口会对文本做 HTML 标签对齐，裸露的 < > 会被当成标签破坏，需转义后再还原
+        texts = [
+            html.escape(data.original_text[:MAX_TEXT_LENGTH], quote=False)
+            for data in subtitle_chunk
         ]
 
-        if texts_to_translate:
+        response = self.session.post(
+            TRANSLATE_ENDPOINT,
+            params={"from": "", "to": target_lang, "isEnterpriseClient": "false"},
+            headers=self.headers,
+            json=texts,
+            timeout=self.timeout,
+        )
+        if not response.ok:
+            raise RuntimeError(
+                f"Bing translation failed: HTTP {response.status_code} {response.text[:200]}"
+            )
+
+        translations = response.json()
+        if not isinstance(translations, list) or len(translations) != len(texts):
+            raise RuntimeError(
+                f"Bing translation returned unexpected response: expected {len(texts)} "
+                f"results, got {len(translations) if isinstance(translations, list) else type(translations).__name__}"
+            )
+
+        for data, item in zip(subtitle_chunk, translations):
             try:
-                params = {
-                    "to": target_lang,
-                    "api-version": "3.0",
-                    "includeSentenceLength": "true",
-                }
+                text = item["translations"][0]["text"]
+            except (KeyError, IndexError, TypeError) as e:
+                raise RuntimeError(f"Bing translation missing result for line {data.index}") from e
+            data.translated_text = html.unescape(text)
 
-                response = self.session.post(
-                    self.translate_endpoint,
-                    params=params,
-                    headers=self.headers,
-                    json=texts_to_translate,
-                    timeout=self.timeout,
-                )
-                response.raise_for_status()
-                translations = response.json()
-
-                # 处理翻译结果
-                for i, translation in enumerate(translations):
-                    subtitle_chunk[i].translated_text = translation["translations"][0][
-                        "text"
-                    ]
-
-            except Exception as e:
-                logger.error(f"Bing translation failed: {str(e)}")
-                resp = locals().get("response")
-                if "token" in str(e).lower() or (
-                    resp is not None
-                    and getattr(resp, "status_code", None) in [401, 403]
-                ):
-                    try:
-                        self._init_session()
-                    except Exception as e:
-                        logger.error(f"重新Failed to init Bing session: {str(e)}")
-
+        logger.debug(f"Bing translated {len(subtitle_chunk)} lines")
         return subtitle_chunk
 
     def _get_cache_key(self, chunk: List[SubtitleProcessData]) -> str:
