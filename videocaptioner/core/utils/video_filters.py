@@ -10,14 +10,18 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 from videocaptioner.core.entities import (
     AreaRect,
     CoverStyleEnum,
     VideoAreaConfig,
+    VideoTrim,
 )
 from videocaptioner.core.utils.logger import setup_logger
+
+if TYPE_CHECKING:
+    from videocaptioner.core.asr.asr_data import ASRData
 
 logger = setup_logger("video_filters")
 
@@ -113,6 +117,45 @@ def build_area_graph(
         append("null")
     graph.append(cur + out_label)
     return ";".join(graph)
+
+
+def trim_input_args(trim: Optional[VideoTrim]) -> List[str]:
+    """片段截取的输入参数（需放在对应 -i 之前，输出时间戳从 0 开始）"""
+    if trim is None or not trim.is_active:
+        return []
+    args = ["-ss", f"{trim.start_ms / 1000:.3f}"]
+    if trim.end_ms > trim.start_ms:
+        args += ["-t", f"{(trim.end_ms - trim.start_ms) / 1000:.3f}"]
+    return args
+
+
+def trimmed_duration(trim: Optional[VideoTrim], full_duration_s: float) -> float:
+    """截取后的输出时长（秒）"""
+    if trim is None or not trim.is_active:
+        return full_duration_s
+    end_s = trim.end_ms / 1000 if trim.end_ms > 0 else full_duration_s
+    if full_duration_s > 0:
+        end_s = min(end_s, full_duration_s)
+    return max(0.0, end_s - trim.start_ms / 1000)
+
+
+def trim_asr_data(asr_data: "ASRData", trim: Optional[VideoTrim]) -> "ASRData":
+    """保留与片段重叠的字幕，裁到片段范围内并平移到从 0 开始"""
+    from videocaptioner.core.asr.asr_data import ASRData, ASRDataSeg
+
+    if trim is None or not trim.is_active:
+        return asr_data
+    start = trim.start_ms
+    end = trim.end_ms if trim.end_ms > 0 else None
+    segments = []
+    for seg in asr_data.segments:
+        if seg.end_time <= start or (end is not None and seg.start_time >= end):
+            continue
+        new_start = max(seg.start_time, start) - start
+        new_end = (min(seg.end_time, end) if end is not None else seg.end_time) - start
+        if new_end > new_start:
+            segments.append(ASRDataSeg(seg.text, new_start, new_end, translated_text=seg.translated_text))
+    return ASRData(segments)
 
 
 def probe_display_size(video_path: str) -> Optional[Tuple[int, int]]:

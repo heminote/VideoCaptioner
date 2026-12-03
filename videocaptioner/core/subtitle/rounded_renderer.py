@@ -14,6 +14,7 @@ from videocaptioner.core.entities import (
     SubtitleLayoutEnum,
     VideoAreaConfig,
     VideoEncoderEnum,
+    VideoTrim,
 )
 from videocaptioner.core.utils.hw_encoder import (
     INTERMEDIATE_NVENC_CQ,
@@ -27,6 +28,9 @@ from videocaptioner.core.utils.video_filters import (
     build_area_graph,
     output_size,
     probe_display_size,
+    trim_asr_data,
+    trim_input_args,
+    trimmed_duration,
 )
 
 from .font_utils import FontType, get_font
@@ -294,6 +298,7 @@ def render_rounded_video(
     video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
     encoder_gpu: int = -1,
     video_area: Optional[VideoAreaConfig] = None,
+    trim: Optional[VideoTrim] = None,
 ) -> None:
     """
     渲染圆角背景字幕到视频（分批overlay方案）
@@ -314,6 +319,7 @@ def render_rounded_video(
         video_encoder: 视频编码器（AUTO/NVENC 不可用或失败时回退 CPU）
         encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
         video_area: 画面区域处理（遮挡/裁剪），在叠加字幕前应用
+        trim: 只输出视频的一段，字幕会相应平移
     """
     # 检查字幕数据
     if not asr_data or not asr_data.segments:
@@ -338,6 +344,10 @@ def render_rounded_video(
 
     # 获取视频信息；裁剪后按输出画面尺寸生成字幕图片
     src_width, src_height, video_duration = _get_video_info(video_path)
+    if trim is not None and trim.is_active:
+        asr_data = trim_asr_data(asr_data, trim)
+        video_duration = trimmed_duration(trim, video_duration)
+        logger.info(f"Trim: {trim.describe()} ({len(asr_data.segments)} subtitle lines)")
     display = probe_display_size(video_path)
     if display:
         src_width, src_height = display
@@ -373,9 +383,6 @@ def render_rounded_video(
                 progress = int((i + 1) / len(asr_data.segments) * 30)
                 progress_callback(progress, f"生成字幕图片 {i + 1}/{len(asr_data.segments)}")
 
-        if not subtitle_frames:
-            raise ValueError("No valid subtitle images generated")
-
         # 步骤2: 分批overlay到视频 (30-100%)
         if Path(output_path).suffix.lower() == ".webm":
             encoder = VideoEncoderEnum.CPU
@@ -396,6 +403,7 @@ def render_rounded_video(
                 preset,
                 progress_callback,
                 area_graph,
+                trim_input_args(trim),
             ),
         )
 
@@ -451,13 +459,15 @@ def _overlay_batches(
     preset: str,
     progress_callback: Optional[Callable],
     area_graph: str = "",
+    trim_args: Optional[List[str]] = None,
 ) -> None:
-    """分批将字幕 PNG overlay 到视频上"""
+    """分批将字幕 PNG overlay 到视频上（片段截取与画面区域只在第一批应用）"""
     logger.debug(f"Overlaying subtitle batches onto video (encoder: {encoder.value})")
     logger.info(f"Video encoder: {encoder.value}")
     BATCH_SIZE = 50
     current_video = video_path
-    total_batches = (len(subtitle_frames) + BATCH_SIZE - 1) // BATCH_SIZE
+    # 片段内没有字幕时也要输出一次（仅截取/区域处理）
+    total_batches = max(1, (len(subtitle_frames) + BATCH_SIZE - 1) // BATCH_SIZE)
 
     for batch_idx in range(total_batches):
         start_idx = batch_idx * BATCH_SIZE
@@ -465,12 +475,15 @@ def _overlay_batches(
         batch_frames = subtitle_frames[start_idx:end_idx]
 
         # 构建overlay滤镜链（画面区域处理只在第一批应用，后续批次已是处理后的视频）
-        input_args = ["-i", current_video]
+        input_args = [*(trim_args or [])] if batch_idx == 0 else []
+        input_args += ["-i", current_video]
         filter_parts = []
         base_label = "[0:v]"
         if batch_idx == 0 and area_graph:
             filter_parts.append(area_graph)
             base_label = "[base]"
+        if not batch_frames:
+            filter_parts.append(f"{base_label}null[v0]")
 
         for local_idx, (start, end, png_path) in enumerate(batch_frames):
             input_args.extend(["-i", str(png_path)])

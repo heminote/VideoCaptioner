@@ -15,6 +15,7 @@ from ..entities import (
     VideoAreaConfig,
     VideoEncoderEnum,
     VideoInfo,
+    VideoTrim,
 )
 from ..subtitle.ass_renderer import render_ass_video
 from ..subtitle.ass_utils import auto_wrap_ass_file
@@ -26,7 +27,12 @@ from ..utils.hw_encoder import (
     run_with_cpu_fallback,
 )
 from ..utils.logger import setup_logger
-from ..utils.video_filters import build_area_graph, probe_display_size
+from ..utils.video_filters import (
+    build_area_graph,
+    probe_display_size,
+    trim_asr_data,
+    trim_input_args,
+)
 
 if TYPE_CHECKING:
     from videocaptioner.core.asr.asr_data import ASRData
@@ -203,8 +209,9 @@ def add_subtitles(
     video_area: Optional[VideoAreaConfig] = None,
     video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
     encoder_gpu: int = -1,
+    trim: Optional[VideoTrim] = None,
 ) -> None:
-    """添加字幕到视频。video_area/video_encoder/encoder_gpu 目前仅用于软字幕模式"""
+    """添加字幕到视频。video_area/video_encoder/encoder_gpu/trim 目前仅用于软字幕模式"""
     assert Path(input_file).is_file(), "输入文件不存在"
     assert Path(subtitle_file).is_file(), "字幕文件不存在"
 
@@ -221,8 +228,17 @@ def add_subtitles(
             soft_subtitle = False
             logger.debug("WebM format, forcing hard subtitles")
 
+        trimming = soft_subtitle and trim is not None and trim.is_active
+        if trimming:
+            # 片段截取：字幕平移到片段起点（写回临时文件，保留原格式）
+            from videocaptioner.core.asr.asr_data import ASRData
+
+            shifted = trim_asr_data(ASRData.from_subtitle_file(processed_subtitle), trim)
+            shifted.save(processed_subtitle)
+            logger.info(f"Trim: {trim.describe()} ({len(shifted.segments)} subtitle lines)")  # type: ignore[union-attr]
+
         if soft_subtitle:
-            # 添加软字幕；启用画面区域时视频需重新编码，否则直接复制视频流
+            # 添加软字幕；启用画面区域或片段截取时视频需重新编码（精确到帧），否则直接复制视频流
             area_graph = ""
             if video_area is not None and video_area.is_active:
                 size = probe_display_size(input_file)
@@ -235,12 +251,15 @@ def add_subtitles(
                 cmd = ["ffmpeg"]
                 if enc is not None:
                     cmd += build_hwaccel_args(enc, encoder_gpu)
+                cmd += trim_input_args(trim if trimming else None)
                 cmd += ["-i", input_file, "-i", processed_subtitle]
                 if enc is None:
                     cmd += ["-c:v", "copy"]
                 else:
-                    cmd += ["-vf", area_graph] + build_video_encode_args(enc, crf, preset, encoder_gpu)
-                    logger.info(f"Video area: {video_area.describe()}, video encoder: {enc.value}")  # type: ignore[union-attr]
+                    if area_graph:
+                        cmd += ["-vf", area_graph]
+                    cmd += build_video_encode_args(enc, crf, preset, encoder_gpu)
+                    logger.info(f"Soft subtitle re-encode, video encoder: {enc.value}")
                 cmd += ["-c:a", "copy", "-c:s", "mov_text", "-y", output]
                 return cmd
 
@@ -272,7 +291,7 @@ def add_subtitles(
                         logger.error(f"stderr: {e.stderr}")
                     raise
 
-            if area_graph:
+            if area_graph or trimming:
                 run_with_cpu_fallback(resolve_encoder(video_encoder, encoder_gpu), _run_soft)
             else:
                 _run_soft(None)
@@ -567,6 +586,7 @@ def add_subtitles_with_style(
     video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
     encoder_gpu: int = -1,
     video_area: Optional[VideoAreaConfig] = None,
+    trim: Optional[VideoTrim] = None,
 ) -> None:
     """
     根据渲染模式选择合成方式
@@ -585,6 +605,7 @@ def add_subtitles_with_style(
         video_encoder: 视频编码器
         encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
         video_area: 画面区域处理（遮挡/裁剪）
+        trim: 只输出视频的一段
     """
 
     if render_mode == SubtitleRenderModeEnum.ROUNDED_BG:
@@ -601,6 +622,7 @@ def add_subtitles_with_style(
             video_encoder=video_encoder,
             encoder_gpu=encoder_gpu,
             video_area=video_area,
+            trim=trim,
         )
     else:
         # ASS 样式模式
@@ -616,4 +638,5 @@ def add_subtitles_with_style(
             video_encoder=video_encoder,
             encoder_gpu=encoder_gpu,
             video_area=video_area,
+            trim=trim,
         )

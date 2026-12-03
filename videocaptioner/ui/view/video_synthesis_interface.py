@@ -4,12 +4,13 @@ import os
 import sys
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTime, pyqtSignal
 from PyQt5.QtGui import QDropEvent
 from PyQt5.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     Action,
     BodyLabel,
+    CaptionLabel,
     CardWidget,
     CommandBar,
     InfoBar,
@@ -19,6 +20,7 @@ from qfluentwidgets import (
     ProgressBar,
     PushButton,
     RoundMenu,
+    TimeEdit,
     ToolTipFilter,
     ToolTipPosition,
     TransparentDropDownPushButton,
@@ -37,8 +39,10 @@ from videocaptioner.core.entities import (
     SynthesisTask,
     VideoAreaConfig,
     VideoQualityEnum,
+    VideoTrim,
 )
 from videocaptioner.core.utils.platform_utils import open_folder
+from videocaptioner.core.utils.video_filters import probe_duration
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
 from videocaptioner.ui.components.VideoAreaDialog import VideoAreaDialog
@@ -117,6 +121,30 @@ class VideoSynthesisInterface(QWidget):
         self.video_layout.addWidget(self.video_input)
         self.video_layout.addWidget(self.video_button)
         self.config_layout.addLayout(self.video_layout)
+
+        # 输出片段（只合成视频的一段）
+        self.trim_layout = QHBoxLayout()
+        self.trim_layout.setSpacing(10)
+        self.trim_label = BodyLabel(self.tr("输出片段"), self)
+        self.trim_start_edit = TimeEdit(self)
+        self.trim_end_edit = TimeEdit(self)
+        for edit in (self.trim_start_edit, self.trim_end_edit):
+            edit.setDisplayFormat("HH:mm:ss.zzz")
+            edit.setMinimumWidth(150)
+            edit.setEnabled(False)
+        self.trim_reset_button = PushButton(self.tr("整段"), self)
+        self.trim_reset_button.setToolTip(self.tr("恢复为完整视频"))
+        self.trim_reset_button.setEnabled(False)
+        self.trim_info_label = CaptionLabel(self.tr("选择视频后可设置开始/结束时间"), self)
+        self.trim_layout.addWidget(self.trim_label)
+        self.trim_layout.addWidget(self.trim_start_edit)
+        self.trim_layout.addWidget(BodyLabel(self.tr("至"), self))
+        self.trim_layout.addWidget(self.trim_end_edit)
+        self.trim_layout.addWidget(self.trim_reset_button)
+        self.trim_layout.addWidget(self.trim_info_label, 1)
+        self.config_layout.addLayout(self.trim_layout)
+        self._trim_video_path = ""
+        self._video_duration_ms = 0
 
         self.main_layout.addWidget(self.config_card)
 
@@ -270,6 +298,12 @@ class VideoSynthesisInterface(QWidget):
         # 文件选择相关信号
         self.subtitle_button.clicked.connect(self.choose_subtitle_file)
         self.video_button.clicked.connect(self.choose_video_file)
+
+        # 输出片段
+        self.video_input.textChanged.connect(self._on_video_path_changed)
+        self.trim_start_edit.timeChanged.connect(self._update_trim_info)
+        self.trim_end_edit.timeChanged.connect(self._update_trim_info)
+        self.trim_reset_button.clicked.connect(self._reset_trim)
 
         # 合成和文件夹相关信号
         self.synthesize_button.clicked.connect(
@@ -507,6 +541,62 @@ class VideoSynthesisInterface(QWidget):
         if file_path:
             self.video_input.setText(file_path)
 
+    def _on_video_path_changed(self, path: str):
+        """切换到新视频时重置输出片段，避免误用上一个视频的时间"""
+        path = path.strip()
+        if path == self._trim_video_path:
+            return
+        self._trim_video_path = path
+        self._video_duration_ms = 0
+        if path and Path(path).is_file():
+            self._video_duration_ms = int(probe_duration(path) * 1000)
+        enabled = self._video_duration_ms > 0
+        for widget in (self.trim_start_edit, self.trim_end_edit, self.trim_reset_button):
+            widget.setEnabled(enabled)
+        if enabled:
+            max_time = QTime(0, 0).addMSecs(min(self._video_duration_ms, 86_399_999))
+            for edit in (self.trim_start_edit, self.trim_end_edit):
+                edit.setTimeRange(QTime(0, 0), max_time)
+        self._reset_trim()
+
+    def _reset_trim(self):
+        self.trim_start_edit.setTime(QTime(0, 0))
+        self.trim_end_edit.setTime(QTime(0, 0).addMSecs(min(self._video_duration_ms, 86_399_999)))
+        self._update_trim_info()
+
+    def _current_trim(self) -> VideoTrim:
+        """当前设置的输出片段；结束时间等于视频结尾时视为到结尾"""
+        if self._video_duration_ms <= 0:
+            return VideoTrim()
+        start_ms = QTime(0, 0).msecsTo(self.trim_start_edit.time())
+        end_ms = QTime(0, 0).msecsTo(self.trim_end_edit.time())
+        if end_ms >= self._video_duration_ms - 1:
+            end_ms = 0
+        return VideoTrim(start_ms=start_ms, end_ms=end_ms)
+
+    def _trim_error(self) -> str:
+        trim = self._current_trim()
+        end_ms = trim.end_ms or self._video_duration_ms
+        if trim.is_active and end_ms - trim.start_ms < 500:
+            return self.tr("结束时间必须比开始时间晚至少 0.5 秒")
+        return ""
+
+    def _update_trim_info(self, *_):
+        if self._video_duration_ms <= 0:
+            self.trim_info_label.setText(self.tr("选择视频后可设置开始/结束时间"))
+            return
+        error = self._trim_error()
+        if error:
+            self.trim_info_label.setText(error)
+            return
+        trim = self._current_trim()
+        if not trim.is_active:
+            self.trim_info_label.setText(self.tr("完整视频"))
+            return
+        length = (trim.end_ms or self._video_duration_ms) - trim.start_ms
+        text = QTime(0, 0).addMSecs(length).toString("HH:mm:ss.zzz")
+        self.trim_info_label.setText(self.tr("片段时长 {0}").format(text))
+
     def create_task(self):
         subtitle_file = self.subtitle_input.text()
         video_file = self.video_input.text()
@@ -538,6 +628,19 @@ class VideoSynthesisInterface(QWidget):
             self.task = self.create_task()
 
         if self.task:
+            error = self._trim_error()
+            if error:
+                InfoBar.error(
+                    self.tr("输出片段无效"),
+                    error,
+                    duration=INFOBAR_DURATION_ERROR,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                self.synthesize_button.setEnabled(True)
+                return
+            if self.task.synthesis_config and self.task.video_path == self._trim_video_path:
+                self.task.synthesis_config.trim = self._current_trim()
             self.video_synthesis_thread = VideoSynthesisThread(self.task)
             self.video_synthesis_thread.finished.connect(
                 self.on_video_synthesis_finished

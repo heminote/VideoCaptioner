@@ -14,6 +14,7 @@ from videocaptioner.core.entities import (
     SubtitleLayoutEnum,
     VideoAreaConfig,
     VideoEncoderEnum,
+    VideoTrim,
 )
 from videocaptioner.core.utils.hw_encoder import (
     build_hwaccel_args,
@@ -26,6 +27,10 @@ from videocaptioner.core.utils.video_filters import (
     build_area_graph,
     output_size,
     probe_display_size,
+    probe_duration,
+    trim_asr_data,
+    trim_input_args,
+    trimmed_duration,
 )
 
 from .ass_utils import auto_wrap_ass_file
@@ -311,6 +316,7 @@ def render_ass_video(
     video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
     encoder_gpu: int = -1,
     video_area: Optional[VideoAreaConfig] = None,
+    trim: Optional[VideoTrim] = None,
 ) -> None:
     """
     渲染 ASS 样式字幕到视频（硬字幕）
@@ -328,10 +334,18 @@ def render_ass_video(
         video_encoder: 视频编码器（AUTO/NVENC 不可用或失败时回退 CPU）
         encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
         video_area: 画面区域处理（遮挡/裁剪），在绘制字幕前应用
+        trim: 只输出视频的一段，字幕会相应平移
     """
     # 检查字幕数据是否为空
     if not asr_data or not asr_data.segments:
         raise ValueError("Empty subtitle data, cannot render video")
+
+    # 片段截取：字幕平移到从 0 开始，进度按片段时长计算
+    total_duration: Optional[float] = None
+    if trim is not None and trim.is_active:
+        asr_data = trim_asr_data(asr_data, trim)
+        total_duration = trimmed_duration(trim, probe_duration(video_path))
+        logger.info(f"Trim: {trim.describe()} ({len(asr_data.segments)} subtitle lines)")
 
     # 获取视频分辨率；裁剪后按输出画面尺寸布局字幕
     src_width, src_height = _get_video_resolution(video_path)
@@ -361,6 +375,7 @@ def render_ass_video(
         def _encode(enc: VideoEncoderEnum) -> None:
             cmd = ["ffmpeg"]
             cmd += build_hwaccel_args(enc, encoder_gpu, cuda_decode=_check_cuda_available())
+            cmd += trim_input_args(trim)
             cmd += ["-i", video_path, "-acodec", "copy"]
             if is_webm:
                 logger.debug("WebM format, using libvpx-vp9")
@@ -369,7 +384,7 @@ def render_ass_video(
                 cmd += build_video_encode_args(enc, crf, preset, encoder_gpu)
             cmd += ["-vf", vf, "-y", output_path]
             logger.info(f"Video encoder: {enc.value}")
-            _run_ffmpeg_with_progress(cmd, progress_callback)
+            _run_ffmpeg_with_progress(cmd, progress_callback, total_duration)
 
         run_with_cpu_fallback(encoder, _encode)
         logger.debug("ASS subtitle rendering complete")
@@ -381,8 +396,10 @@ def render_ass_video(
             Path(processed_subtitle).unlink(missing_ok=True)
 
 
-def _run_ffmpeg_with_progress(cmd: list, progress_callback: Optional[Callable]) -> None:
-    """运行 FFmpeg 并解析 stderr 中的进度"""
+def _run_ffmpeg_with_progress(
+    cmd: list, progress_callback: Optional[Callable], total_duration: Optional[float] = None
+) -> None:
+    """运行 FFmpeg 并解析 stderr 中的进度；total_duration 为空时从 ffmpeg 输出读取"""
     cmd_str = subprocess.list2cmdline(cmd)
     logger.debug(f"FFmpeg ASS render cmd: {cmd_str}")
 
@@ -402,7 +419,6 @@ def _run_ffmpeg_with_progress(cmd: list, progress_callback: Optional[Callable]) 
         assert process.stderr is not None
 
         # 实时Reading输出并调用回调
-        total_duration = None
         current_time = 0
         stderr_tail: list = []
 

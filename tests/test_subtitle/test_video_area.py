@@ -14,6 +14,7 @@ from videocaptioner.core.entities import (
     SubtitleLayoutEnum,
     SubtitleRenderModeEnum,
     VideoAreaConfig,
+    VideoTrim,
 )
 from videocaptioner.core.utils.video_filters import (
     MIN_REGION_PX,
@@ -165,3 +166,89 @@ def test_area_preview_renders_output_size(tmp_path, sample_video):
 
     assert ok
     assert Image.open(out).size == (320, 360)
+
+
+def test_trim_shifts_and_clips_subtitles():
+    from videocaptioner.core.utils.video_filters import trim_asr_data
+
+    data = ASRData([
+        ASRDataSeg("before", 0, 900),
+        ASRDataSeg("straddles start", 900, 1500, translated_text="t"),
+        ASRDataSeg("inside", 1600, 2000),
+        ASRDataSeg("straddles end", 2800, 3500),
+        ASRDataSeg("after", 3600, 4000),
+    ])
+
+    result = trim_asr_data(data, VideoTrim(start_ms=1000, end_ms=3000))
+
+    assert [(s.text, s.start_time, s.end_time) for s in result.segments] == [
+        ("straddles start", 0, 500), ("inside", 600, 1000), ("straddles end", 1800, 2000),
+    ]
+    assert result.segments[0].translated_text == "t"
+    open_ended = trim_asr_data(data, VideoTrim(start_ms=3000))
+    assert [(s.text, s.start_time) for s in open_ended.segments] == [("straddles end", 0), ("after", 600)]
+    assert trim_asr_data(data, VideoTrim()) is data
+
+
+def test_trim_input_args_and_duration():
+    from videocaptioner.core.utils.video_filters import trim_input_args, trimmed_duration
+
+    assert trim_input_args(VideoTrim()) == []
+    assert trim_input_args(VideoTrim(1500, 4000)) == ["-ss", "1.500", "-t", "2.500"]
+    assert trim_input_args(VideoTrim(1500, 0)) == ["-ss", "1.500"]
+    assert trimmed_duration(VideoTrim(1500, 0), 10.0) == pytest.approx(8.5)
+    assert trimmed_duration(VideoTrim(1000, 99_000), 10.0) == pytest.approx(9.0)
+
+
+def _duration(path) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return float(out.strip())
+
+
+@pytest.fixture
+def long_video(tmp_path):
+    video = tmp_path / "long.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:d=6",
+         "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "250", str(video)],
+        check=True,
+    )
+    return video
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("mode", list(SubtitleRenderModeEnum))
+def test_hard_subtitle_render_trims_video(tmp_path, long_video, mode):
+    from videocaptioner.core.utils.video_utils import add_subtitles_with_style
+
+    out = tmp_path / f"trim_{mode.name}.mp4"
+    add_subtitles_with_style(
+        str(long_video), ASRData([ASRDataSeg("only in first second", 0, 900)]), str(out), mode,
+        SubtitleLayoutEnum.ONLY_ORIGINAL, trim=VideoTrim(start_ms=2000, end_ms=4500),
+    )
+
+    assert _duration(out) == pytest.approx(2.5, abs=0.15)
+
+
+@requires_ffmpeg
+def test_soft_subtitle_trim_is_frame_accurate_and_shifts_subtitles(tmp_path, long_video):
+    from videocaptioner.core.utils.video_utils import add_subtitles
+
+    srt = tmp_path / "s.srt"
+    srt.write_text(
+        "1\n00:00:02,500 --> 00:00:03,000\nhello\n\n2\n00:00:05,500 --> 00:00:05,900\nlater\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "soft_trim.mp4"
+
+    add_subtitles(str(long_video), str(srt), str(out), soft_subtitle=True, trim=VideoTrim(2000, 4000))
+
+    assert _duration(out) == pytest.approx(2.0, abs=0.15)
+    extracted = tmp_path / "out.srt"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(out), "-map", "0:s:0", str(extracted)], check=True)
+    text = extracted.read_text(encoding="utf-8")
+    assert "00:00:00,500 --> 00:00:01,000" in text
+    assert "later" not in text

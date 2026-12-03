@@ -240,6 +240,29 @@ class CoverRegion:
 
 
 @dataclass
+class VideoTrim:
+    """合成时只输出视频的一段（毫秒）。end_ms 为 0 表示到视频结尾"""
+
+    start_ms: int = 0
+    end_ms: int = 0
+
+    @property
+    def is_active(self) -> bool:
+        return self.start_ms > 0 or self.end_ms > 0
+
+    def describe(self) -> str:
+        if not self.is_active:
+            return "Full video"
+
+        def fmt(ms: int) -> str:
+            s = ms / 1000
+            return f"{int(s // 3600):02d}:{int(s % 3600 // 60):02d}:{s % 60:06.3f}"
+
+        end = fmt(self.end_ms) if self.end_ms > 0 else "end"
+        return f"{fmt(self.start_ms)} - {end}"
+
+
+@dataclass
 class VideoAreaConfig:
     """视频画面区域处理：先应用遮挡区域，再裁剪，最后绘制字幕"""
 
@@ -822,6 +845,8 @@ class SynthesisConfig:
     encoder_gpu: int = -1
     # 画面区域（裁剪 / 遮挡）
     video_area: VideoAreaConfig = field(default_factory=VideoAreaConfig)
+    # 输出片段（只合成视频的一段）
+    trim: VideoTrim = field(default_factory=VideoTrim)
     # 字幕样式配置
     ass_style: str = ""  # ASS 样式字符串
     rounded_style: Optional[dict] = None  # 圆角背景样式配置
@@ -841,6 +866,7 @@ class SynthesisConfig:
                 gpu = "Auto" if self.encoder_gpu < 0 else str(self.encoder_gpu)
                 lines.append(f"Encoder: {self.video_encoder.value} (GPU: {gpu})")
             lines.append(f"Video Area: {self.video_area.describe()}")
+            lines.append(f"Trim: {self.trim.describe()}")
         lines.append("=" * 44)
         return "\n".join(lines)
 
