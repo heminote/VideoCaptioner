@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 from PIL import Image, ImageDraw
 
-from videocaptioner.core.entities import SubtitleLayoutEnum, VideoEncoderEnum
+from videocaptioner.core.entities import (
+    SubtitleLayoutEnum,
+    VideoAreaConfig,
+    VideoEncoderEnum,
+)
 from videocaptioner.core.utils.hw_encoder import (
     INTERMEDIATE_NVENC_CQ,
     build_hwaccel_args,
@@ -19,6 +23,11 @@ from videocaptioner.core.utils.hw_encoder import (
     run_with_cpu_fallback,
 )
 from videocaptioner.core.utils.logger import setup_logger
+from videocaptioner.core.utils.video_filters import (
+    build_area_graph,
+    output_size,
+    probe_display_size,
+)
 
 from .font_utils import FontType, get_font
 from .styles import RoundedBgStyle
@@ -284,6 +293,7 @@ def render_rounded_video(
     reference_height: int = 720,
     video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
     encoder_gpu: int = -1,
+    video_area: Optional[VideoAreaConfig] = None,
 ) -> None:
     """
     渲染圆角背景字幕到视频（分批overlay方案）
@@ -303,6 +313,7 @@ def render_rounded_video(
         reference_height: 参考高度（固定720P）
         video_encoder: 视频编码器（AUTO/NVENC 不可用或失败时回退 CPU）
         encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
+        video_area: 画面区域处理（遮挡/裁剪），在叠加字幕前应用
     """
     # 检查字幕数据
     if not asr_data or not asr_data.segments:
@@ -325,26 +336,17 @@ def render_rounded_video(
         if not has_translation:
             layout = SubtitleLayoutEnum.ONLY_ORIGINAL
 
-    # 获取视频信息
-    width, height, video_duration = _get_video_info(video_path)
+    # 获取视频信息；裁剪后按输出画面尺寸生成字幕图片
+    src_width, src_height, video_duration = _get_video_info(video_path)
+    display = probe_display_size(video_path)
+    if display:
+        src_width, src_height = display
+    width, height = output_size(video_area, src_width, src_height)
+    area_graph = build_area_graph(video_area, src_width, src_height, "[0:v]", "[base]")
+    if area_graph:
+        logger.info(f"Video area: {video_area.describe()} -> {width}x{height}")  # type: ignore[union-attr]
 
-    # 构建并缩放样式
-    style_config = rounded_style or {}
-    style_config["layout"] = layout
-    style = RoundedBgStyle(**style_config)
-
-    scale_factor = height / reference_height
-    if scale_factor != 1.0:
-        style = replace(
-            style,
-            font_size=int(style.font_size * scale_factor),
-            corner_radius=int(style.corner_radius * scale_factor),
-            padding_h=int(style.padding_h * scale_factor),
-            padding_v=int(style.padding_v * scale_factor),
-            margin_bottom=int(style.margin_bottom * scale_factor),
-            line_spacing=int(style.line_spacing * scale_factor),
-            letter_spacing=int(style.letter_spacing * scale_factor),
-        )
+    style = scaled_rounded_style(rounded_style, layout, height, reference_height)
 
     with tempfile.TemporaryDirectory(prefix="rounded_subtitle_") as temp_dir:
         temp_path = Path(temp_dir)
@@ -354,15 +356,7 @@ def render_rounded_video(
         subtitle_frames = []
 
         for i, seg in enumerate(asr_data.segments):
-            # 根据布局确定主副文本
-            if layout == SubtitleLayoutEnum.ONLY_ORIGINAL:
-                primary, secondary = seg.text, ""
-            elif layout == SubtitleLayoutEnum.ONLY_TRANSLATE:
-                primary, secondary = seg.translated_text or "", ""
-            elif layout == SubtitleLayoutEnum.ORIGINAL_ON_TOP:
-                primary, secondary = seg.text, seg.translated_text or ""
-            else:  # TRANSLATE_ON_TOP
-                primary, secondary = seg.translated_text or "", seg.text
+            primary, secondary = layout_texts(seg.text, seg.translated_text, layout)
 
             # 渲染字幕图片
             img = render_subtitle_image(primary, secondary, width, height, style)
@@ -401,10 +395,48 @@ def render_rounded_video(
                 crf,
                 preset,
                 progress_callback,
+                area_graph,
             ),
         )
 
         logger.debug("Video synthesis complete")
+
+
+def layout_texts(text: str, translated: str, layout: SubtitleLayoutEnum) -> Tuple[str, str]:
+    """根据布局返回 (上方主文本, 下方副文本)"""
+    translated = translated or ""
+    if layout == SubtitleLayoutEnum.ONLY_ORIGINAL:
+        return text, ""
+    if layout == SubtitleLayoutEnum.ONLY_TRANSLATE:
+        return translated, ""
+    if layout == SubtitleLayoutEnum.ORIGINAL_ON_TOP:
+        return text, translated
+    return translated, text  # TRANSLATE_ON_TOP
+
+
+def scaled_rounded_style(
+    rounded_style: Optional[dict],
+    layout: SubtitleLayoutEnum,
+    height: int,
+    reference_height: int = 720,
+) -> RoundedBgStyle:
+    """构建按画面高度缩放的圆角背景样式"""
+    style_config = dict(rounded_style or {})
+    style_config["layout"] = layout
+    style = RoundedBgStyle(**style_config)
+    scale_factor = height / reference_height
+    if scale_factor == 1.0:
+        return style
+    return replace(
+        style,
+        font_size=int(style.font_size * scale_factor),
+        corner_radius=int(style.corner_radius * scale_factor),
+        padding_h=int(style.padding_h * scale_factor),
+        padding_v=int(style.padding_v * scale_factor),
+        margin_bottom=int(style.margin_bottom * scale_factor),
+        line_spacing=int(style.line_spacing * scale_factor),
+        letter_spacing=int(style.letter_spacing * scale_factor),
+    )
 
 
 def _overlay_batches(
@@ -418,6 +450,7 @@ def _overlay_batches(
     crf: int,
     preset: str,
     progress_callback: Optional[Callable],
+    area_graph: str = "",
 ) -> None:
     """分批将字幕 PNG overlay 到视频上"""
     logger.debug(f"Overlaying subtitle batches onto video (encoder: {encoder.value})")
@@ -431,13 +464,17 @@ def _overlay_batches(
         end_idx = min((batch_idx + 1) * BATCH_SIZE, len(subtitle_frames))
         batch_frames = subtitle_frames[start_idx:end_idx]
 
-        # 构建overlay滤镜链
+        # 构建overlay滤镜链（画面区域处理只在第一批应用，后续批次已是处理后的视频）
         input_args = ["-i", current_video]
         filter_parts = []
+        base_label = "[0:v]"
+        if batch_idx == 0 and area_graph:
+            filter_parts.append(area_graph)
+            base_label = "[base]"
 
         for local_idx, (start, end, png_path) in enumerate(batch_frames):
             input_args.extend(["-i", str(png_path)])
-            prev = f"[v{local_idx}]" if local_idx > 0 else "[0:v]"
+            prev = f"[v{local_idx}]" if local_idx > 0 else base_label
             curr = f"[{local_idx + 1}:v]"
             out = f"[v{local_idx + 1}]"
             filter_parts.append(

@@ -35,11 +35,13 @@ from videocaptioner.core.entities import (
     SupportedSubtitleFormats,
     SupportedVideoFormats,
     SynthesisTask,
+    VideoAreaConfig,
     VideoQualityEnum,
 )
 from videocaptioner.core.utils.platform_utils import open_folder
 from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
+from videocaptioner.ui.components.VideoAreaDialog import VideoAreaDialog
 from videocaptioner.ui.task_factory import TaskFactory
 from videocaptioner.ui.thread.video_synthesis_thread import VideoSynthesisThread
 
@@ -206,6 +208,16 @@ class VideoSynthesisInterface(QWidget):
 
         self.command_bar.addSeparator()
 
+        # 添加画面区域（裁剪/遮挡）按钮
+        self.video_area_action = Action(
+            FIF.FIT_PAGE,
+            self.tr("画面区域"),
+            triggered=self.open_video_area_dialog,
+        )
+        self.command_bar.addAction(self.video_area_action)
+
+        self.command_bar.addSeparator()
+
         # 添加打开文件夹按钮
         folder_action = Action(FIF.FOLDER, "", triggered=self.open_video_folder)
         folder_action.setToolTip(self.tr("打开输出文件夹"))
@@ -281,6 +293,7 @@ class VideoSynthesisInterface(QWidget):
         self.use_style_action.setChecked(cfg.use_subtitle_style.value)
         self.render_mode_button.setText(cfg.subtitle_render_mode.value.value)
         self._update_synthesis_controls_state()
+        self._update_video_area_label()
 
     def on_soft_subtitle_action_triggered(self, checked: bool):
         """处理软字幕按钮点击（更新配置+显示InfoBar）"""
@@ -415,9 +428,53 @@ class VideoSynthesisInterface(QWidget):
         self.soft_subtitle_action.setEnabled(need_video)
         self.use_style_action.setEnabled(need_video)
         self.video_quality_button.setEnabled(need_video)
+        self.video_area_action.setEnabled(need_video)
 
         # 渲染模式按钮需要同时满足：合成视频开启 且 使用样式开启
         self._update_style_controls_state()
+
+    def _update_video_area_label(self):
+        """在按钮上显示当前画面区域状态，避免忘记关闭"""
+        area = VideoAreaConfig.from_dict(cfg.video_area.value)
+        if not area.is_active:
+            self.video_area_action.setText(self.tr("画面区域"))
+            self.video_area_action.setToolTip(self.tr("裁剪画面或遮挡原有字幕、水印（未启用）"))
+            return
+        parts = []
+        if area.crop is not None:
+            parts.append(self.tr("裁剪"))
+        if area.covers:
+            parts.append(self.tr("遮挡×{0}").format(len(area.covers)))
+        self.video_area_action.setText(self.tr("画面区域：") + "+".join(parts))
+        self.video_area_action.setToolTip(self.tr("已启用：") + area.describe())
+
+    def open_video_area_dialog(self):
+        video_file = self.video_input.text().strip() or (self.task.video_path if self.task else "")
+        if not video_file or not Path(video_file).is_file():
+            InfoBar.warning(
+                self.tr("请先选择视频"),
+                self.tr("需要先选择视频文件才能设置画面区域"),
+                duration=INFOBAR_DURATION_WARNING,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return
+
+        use_style = cfg.use_subtitle_style.value
+        dialog = VideoAreaDialog(
+            video_path=video_file,
+            area=VideoAreaConfig.from_dict(cfg.video_area.value),
+            subtitle_path=self.subtitle_input.text().strip(),
+            render_mode=cfg.subtitle_render_mode.value,
+            layout=cfg.subtitle_layout.value,
+            ass_style=TaskFactory.get_ass_style(cfg.subtitle_style_name.value) if use_style else "",
+            rounded_style=TaskFactory.get_rounded_style() if use_style else None,
+            show_subtitles=not cfg.soft_subtitle.value,
+            parent=self.window(),
+        )
+        if dialog.exec():
+            cfg.set(cfg.video_area, dialog.get_area().to_dict())
+            self._update_video_area_label()
 
     def _update_style_controls_state(self):
         """更新样式相关控件的启用/禁用状态"""

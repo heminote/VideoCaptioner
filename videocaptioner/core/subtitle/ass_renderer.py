@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Callable, Optional, Tuple
 from PIL import Image
 
 from videocaptioner.config import CACHE_PATH, FONTS_PATH, RESOURCE_PATH
-from videocaptioner.core.entities import SubtitleLayoutEnum, VideoEncoderEnum
+from videocaptioner.core.entities import (
+    SubtitleLayoutEnum,
+    VideoAreaConfig,
+    VideoEncoderEnum,
+)
 from videocaptioner.core.utils.hw_encoder import (
     build_hwaccel_args,
     build_video_encode_args,
@@ -18,6 +22,11 @@ from videocaptioner.core.utils.hw_encoder import (
     run_with_cpu_fallback,
 )
 from videocaptioner.core.utils.logger import setup_logger
+from videocaptioner.core.utils.video_filters import (
+    build_area_graph,
+    output_size,
+    probe_display_size,
+)
 
 from .ass_utils import auto_wrap_ass_file
 
@@ -229,7 +238,11 @@ def render_ass_preview(
 
 
 def _get_video_resolution(video_path: str) -> Tuple[int, int]:
-    """获取视频分辨率"""
+    """获取视频显示分辨率（优先 ffprobe，考虑旋转元数据）"""
+    size = probe_display_size(video_path)
+    if size:
+        return size
+
     result = subprocess.run(
         ["ffmpeg", "-i", video_path],
         capture_output=True,
@@ -247,6 +260,44 @@ def _get_video_resolution(video_path: str) -> Tuple[int, int]:
     return 1920, 1080  # 默认返回 1080P
 
 
+def build_ass_subtitle_file(
+    asr_data: "ASRData",
+    style_str: str,
+    layout: SubtitleLayoutEnum,
+    width: int,
+    height: int,
+    reference_height: int = 720,
+) -> Tuple[str, str]:
+    """生成按画面尺寸缩放并自动换行的临时 ASS 文件
+
+    Returns:
+        (原始临时文件路径, 处理后的文件路径)，两者都需由调用方删除
+    """
+    scale_factor = height / reference_height
+    style_str = _scale_ass_style(style_str, scale_factor)
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".ass", delete=False, encoding="utf-8"
+    ) as temp_file:
+        temp_file.write(
+            asr_data.to_ass(
+                style_str=style_str,
+                layout=layout,
+                save_path=None,
+                video_width=width,
+                video_height=height,
+            )
+        )
+        temp_ass_path = temp_file.name
+    return temp_ass_path, auto_wrap_ass_file(temp_ass_path)
+
+
+def ass_filter(ass_path: str) -> str:
+    """构建带内置字体目录的 ass 滤镜"""
+    subtitle_path_escaped = Path(ass_path).as_posix().replace(":", r"\:")
+    fonts_dir_escaped = FONTS_PATH.as_posix().replace(":", r"\:")
+    return f"ass='{subtitle_path_escaped}':fontsdir='{fonts_dir_escaped}'"
+
+
 def render_ass_video(
     video_path: str,
     asr_data: "ASRData",
@@ -259,6 +310,7 @@ def render_ass_video(
     reference_height: int = 720,
     video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
     encoder_gpu: int = -1,
+    video_area: Optional[VideoAreaConfig] = None,
 ) -> None:
     """
     渲染 ASS 样式字幕到视频（硬字幕）
@@ -275,48 +327,30 @@ def render_ass_video(
         reference_height: 参考高度（固定720P）
         video_encoder: 视频编码器（AUTO/NVENC 不可用或失败时回退 CPU）
         encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
+        video_area: 画面区域处理（遮挡/裁剪），在绘制字幕前应用
     """
     # 检查字幕数据是否为空
     if not asr_data or not asr_data.segments:
         raise ValueError("Empty subtitle data, cannot render video")
 
-    # 获取视频分辨率
-    width, height = _get_video_resolution(video_path)
+    # 获取视频分辨率；裁剪后按输出画面尺寸布局字幕
+    src_width, src_height = _get_video_resolution(video_path)
+    width, height = output_size(video_area, src_width, src_height)
+    area_graph = build_area_graph(video_area, src_width, src_height)
+    if area_graph:
+        logger.info(f"Video area: {video_area.describe()} -> {width}x{height}")  # type: ignore[union-attr]
 
-    # 根据视频高度自动缩放样式
-    scale_factor = height / reference_height
-    style_str = _scale_ass_style(style_str, scale_factor)
-
-    # 生成临时 ASS 文件（传入实际视频分辨率）
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".ass", delete=False, encoding="utf-8"
-    ) as temp_file:
-        ass_content = asr_data.to_ass(
-            style_str=style_str,
-            layout=layout,
-            save_path=None,
-            video_width=width,
-            video_height=height,
-        )
-        temp_file.write(ass_content)
-        temp_ass_path = temp_file.name
-
-    processed_subtitle = temp_ass_path
+    temp_ass_path, processed_subtitle = build_ass_subtitle_file(
+        asr_data, style_str, layout, width, height, reference_height
+    )
     try:
-        # 自动换行处理
-        processed_subtitle = auto_wrap_ass_file(temp_ass_path)
-
-        # 转义字幕路径
-        subtitle_path_escaped = Path(processed_subtitle).as_posix().replace(":", r"\:")
-
         # 构建 FFmpeg Command
         is_webm = Path(output_path).suffix.lower() == ".webm"
 
-        # 添加内置字体目录支持
-        fonts_dir_escaped = FONTS_PATH.as_posix().replace(":", r"\:")
-
-        # 统一使用 ass 滤镜
-        vf = f"ass='{subtitle_path_escaped}':fontsdir='{fonts_dir_escaped}'"
+        # 先处理画面区域，再绘制字幕
+        vf = ass_filter(processed_subtitle)
+        if area_graph:
+            vf = f"{area_graph},{vf}"
 
         if is_webm:
             # WebM 需要 VP9，NVENC 不适用

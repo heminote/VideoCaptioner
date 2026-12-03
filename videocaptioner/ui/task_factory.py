@@ -14,6 +14,7 @@ from videocaptioner.core.entities import (
     TranscribeConfig,
     TranscribeTask,
     TranscriptAndSubtitleTask,
+    VideoAreaConfig,
 )
 from videocaptioner.ui.common.config import cfg
 
@@ -232,6 +233,7 @@ class TaskFactory:
             video_quality=cfg.video_quality.value,
             video_encoder=cfg.video_encoder.value,
             encoder_gpu=int(cfg.encoder_gpu.value),
+            video_area=VideoAreaConfig.from_dict(cfg.video_area.value),
             subtitle_layout=cfg.subtitle_layout.value,
             ass_style=TaskFactory.get_ass_style(cfg.subtitle_style_name.value) if use_style else "",
             rounded_style=TaskFactory.get_rounded_style() if use_style else None,

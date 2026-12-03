@@ -12,13 +12,21 @@ from ..entities import (
     AudioStreamInfo,
     SubtitleLayoutEnum,
     SubtitleRenderModeEnum,
+    VideoAreaConfig,
     VideoEncoderEnum,
     VideoInfo,
 )
 from ..subtitle.ass_renderer import render_ass_video
 from ..subtitle.ass_utils import auto_wrap_ass_file
 from ..subtitle.rounded_renderer import render_rounded_video
+from ..utils.hw_encoder import (
+    build_hwaccel_args,
+    build_video_encode_args,
+    resolve_encoder,
+    run_with_cpu_fallback,
+)
 from ..utils.logger import setup_logger
+from ..utils.video_filters import build_area_graph, probe_display_size
 
 if TYPE_CHECKING:
     from videocaptioner.core.asr.asr_data import ASRData
@@ -192,7 +200,11 @@ def add_subtitles(
     vcodec: str = "libx264",
     soft_subtitle: bool = False,
     progress_callback: Optional[Callable] = None,
+    video_area: Optional[VideoAreaConfig] = None,
+    video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
+    encoder_gpu: int = -1,
 ) -> None:
+    """添加字幕到视频。video_area/video_encoder/encoder_gpu 目前仅用于软字幕模式"""
     assert Path(input_file).is_file(), "输入文件不存在"
     assert Path(subtitle_file).is_file(), "字幕文件不存在"
 
@@ -210,47 +222,60 @@ def add_subtitles(
             logger.debug("WebM format, forcing hard subtitles")
 
         if soft_subtitle:
-            # 添加软字幕
-            cmd = [
-                "ffmpeg",
-                "-i",
-                input_file,
-                "-i",
-                processed_subtitle,
-                "-c:v",
-                "copy",
-                "-c:a",
-                "copy",
-                "-c:s",
-                "mov_text",
-                "-y",
-                output,
-            ]
-            logger.debug(f"FFmpeg soft subtitle cmd: {' '.join(cmd)}")
-            try:
-                subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    check=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=(
-                        getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                        if os.name == "nt"
-                        else 0
-                    ),
-                )
-                logger.debug("Soft subtitle added")
-            except subprocess.CalledProcessError as e:
-                logger.error("FFmpeg soft subtitle failed")
-                logger.error(f"Return code: {e.returncode}")
-                logger.error(f"Command: {' '.join(e.cmd)}")
-                if e.stdout:
-                    logger.error(f"stdout: {e.stdout}")
-                if e.stderr:
-                    logger.error(f"stderr: {e.stderr}")
-                raise
+            # 添加软字幕；启用画面区域时视频需重新编码，否则直接复制视频流
+            area_graph = ""
+            if video_area is not None and video_area.is_active:
+                size = probe_display_size(input_file)
+                if size:
+                    area_graph = build_area_graph(video_area, size[0], size[1])
+                else:
+                    logger.warning("Cannot read video size, video area ignored")
+
+            def _soft_cmd(enc: Optional[VideoEncoderEnum]) -> list:
+                cmd = ["ffmpeg"]
+                if enc is not None:
+                    cmd += build_hwaccel_args(enc, encoder_gpu)
+                cmd += ["-i", input_file, "-i", processed_subtitle]
+                if enc is None:
+                    cmd += ["-c:v", "copy"]
+                else:
+                    cmd += ["-vf", area_graph] + build_video_encode_args(enc, crf, preset, encoder_gpu)
+                    logger.info(f"Video area: {video_area.describe()}, video encoder: {enc.value}")  # type: ignore[union-attr]
+                cmd += ["-c:a", "copy", "-c:s", "mov_text", "-y", output]
+                return cmd
+
+            def _run_soft(enc: Optional[VideoEncoderEnum]) -> None:
+                cmd = _soft_cmd(enc)
+                logger.debug(f"FFmpeg soft subtitle cmd: {' '.join(cmd)}")
+                try:
+                    subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        check=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=(
+                            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                            if os.name == "nt"
+                            else 0
+                        ),
+                    )
+                    logger.debug("Soft subtitle added")
+                except subprocess.CalledProcessError as e:
+                    logger.error("FFmpeg soft subtitle failed")
+                    logger.error(f"Return code: {e.returncode}")
+                    logger.error(f"Command: {' '.join(e.cmd)}")
+                    if e.stdout:
+                        logger.error(f"stdout: {e.stdout}")
+                    if e.stderr:
+                        logger.error(f"stderr: {e.stderr}")
+                    raise
+
+            if area_graph:
+                run_with_cpu_fallback(resolve_encoder(video_encoder, encoder_gpu), _run_soft)
+            else:
+                _run_soft(None)
         else:
             # 使用硬字幕
             subtitle_path_escaped = (
@@ -541,6 +566,7 @@ def add_subtitles_with_style(
     progress_callback: Optional[Callable] = None,
     video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU,
     encoder_gpu: int = -1,
+    video_area: Optional[VideoAreaConfig] = None,
 ) -> None:
     """
     根据渲染模式选择合成方式
@@ -558,6 +584,7 @@ def add_subtitles_with_style(
         progress_callback: 进度回调
         video_encoder: 视频编码器
         encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
+        video_area: 画面区域处理（遮挡/裁剪）
     """
 
     if render_mode == SubtitleRenderModeEnum.ROUNDED_BG:
@@ -573,6 +600,7 @@ def add_subtitles_with_style(
             progress_callback=progress_callback,
             video_encoder=video_encoder,
             encoder_gpu=encoder_gpu,
+            video_area=video_area,
         )
     else:
         # ASS 样式模式
@@ -587,4 +615,5 @@ def add_subtitles_with_style(
             progress_callback=progress_callback,
             video_encoder=video_encoder,
             encoder_gpu=encoder_gpu,
+            video_area=video_area,
         )

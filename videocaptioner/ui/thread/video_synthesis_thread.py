@@ -77,6 +77,9 @@ class VideoSynthesisThread(QThread):
                         preset=preset,
                         soft_subtitle=True,
                         progress_callback=self.progress_callback,
+                        video_area=config.video_area,
+                        video_encoder=config.video_encoder,
+                        encoder_gpu=config.encoder_gpu,
                     )
                 finally:
                     Path(temp_srt_path).unlink(missing_ok=True)
@@ -96,6 +99,7 @@ class VideoSynthesisThread(QThread):
                     progress_callback=self.progress_callback,
                     video_encoder=config.video_encoder,
                     encoder_gpu=config.encoder_gpu,
+                    video_area=config.video_area,
                 )
 
             self.progress.emit(100, self.tr("合成完成"))

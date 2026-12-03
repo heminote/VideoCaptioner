@@ -176,6 +176,112 @@ class VideoEncoderEnum(Enum):
     NVENC = "NVIDIA NVENC (h264_nvenc)"
 
 
+@dataclass
+class AreaRect:
+    """视频画面中的矩形区域，坐标为相对源画面的比例 (0-1)"""
+
+    x: float
+    y: float
+    w: float
+    h: float
+
+    def to_dict(self) -> dict:
+        return {"x": self.x, "y": self.y, "w": self.w, "h": self.h}
+
+    @staticmethod
+    def from_dict(data: dict) -> "AreaRect":
+        return AreaRect(
+            x=float(data.get("x", 0.0)),
+            y=float(data.get("y", 0.0)),
+            w=float(data.get("w", 1.0)),
+            h=float(data.get("h", 1.0)),
+        )
+
+
+class CoverStyleEnum(Enum):
+    """遮挡区域的处理方式"""
+
+    BLUR = "blur"
+    FILL = "fill"
+
+
+@dataclass
+class CoverRegion:
+    """遮挡区域（模糊或纯色填充），用于盖住原有硬字幕、水印、台标等"""
+
+    rect: AreaRect
+    style: CoverStyleEnum = CoverStyleEnum.BLUR
+    color: str = "#000000"  # 纯色填充颜色
+    opacity: float = 1.0  # 纯色填充不透明度 0-1
+    strength: int = 20  # 模糊强度（会按区域大小自动限制）
+
+    def to_dict(self) -> dict:
+        return {
+            "rect": self.rect.to_dict(),
+            "style": self.style.value,
+            "color": self.color,
+            "opacity": self.opacity,
+            "strength": self.strength,
+        }
+
+    @staticmethod
+    def from_dict(data: dict) -> "CoverRegion":
+        try:
+            style = CoverStyleEnum(data.get("style", CoverStyleEnum.BLUR.value))
+        except ValueError:
+            style = CoverStyleEnum.BLUR
+        return CoverRegion(
+            rect=AreaRect.from_dict(data.get("rect", {})),
+            style=style,
+            color=str(data.get("color", "#000000")),
+            opacity=float(data.get("opacity", 1.0)),
+            strength=int(data.get("strength", 20)),
+        )
+
+
+@dataclass
+class VideoAreaConfig:
+    """视频画面区域处理：先应用遮挡区域，再裁剪，最后绘制字幕"""
+
+    enabled: bool = False
+    crop: Optional[AreaRect] = None
+    covers: list[CoverRegion] = field(default_factory=list)
+
+    @property
+    def is_active(self) -> bool:
+        return self.enabled and (self.crop is not None or bool(self.covers))
+
+    def describe(self) -> str:
+        if not self.is_active:
+            return "Off"
+        parts = []
+        if self.crop is not None:
+            parts.append(f"crop {self.crop.w:.0%}x{self.crop.h:.0%}")
+        if self.covers:
+            parts.append(f"{len(self.covers)} cover region(s)")
+        return ", ".join(parts)
+
+    def to_dict(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "crop": self.crop.to_dict() if self.crop else None,
+            "covers": [c.to_dict() for c in self.covers],
+        }
+
+    @staticmethod
+    def from_dict(data: Optional[dict]) -> "VideoAreaConfig":
+        if not isinstance(data, dict):
+            return VideoAreaConfig()
+        crop = data.get("crop")
+        return VideoAreaConfig(
+            enabled=bool(data.get("enabled", False)),
+            crop=AreaRect.from_dict(crop) if isinstance(crop, dict) else None,
+            covers=[
+                CoverRegion.from_dict(c) for c in data.get("covers", []) if isinstance(c, dict)
+            ],
+        )
+
+
 class VideoQualityEnum(Enum):
     """视频合成质量"""
 
@@ -714,6 +820,8 @@ class SynthesisConfig:
     # 硬字幕编码器与 NVENC 使用的 GPU（-1 表示自动）
     video_encoder: VideoEncoderEnum = VideoEncoderEnum.CPU
     encoder_gpu: int = -1
+    # 画面区域（裁剪 / 遮挡）
+    video_area: VideoAreaConfig = field(default_factory=VideoAreaConfig)
     # 字幕样式配置
     ass_style: str = ""  # ASS 样式字符串
     rounded_style: Optional[dict] = None  # 圆角背景样式配置
@@ -732,6 +840,7 @@ class SynthesisConfig:
             if not self.soft_subtitle:
                 gpu = "Auto" if self.encoder_gpu < 0 else str(self.encoder_gpu)
                 lines.append(f"Encoder: {self.video_encoder.value} (GPU: {gpu})")
+            lines.append(f"Video Area: {self.video_area.describe()}")
         lines.append("=" * 44)
         return "\n".join(lines)
 
