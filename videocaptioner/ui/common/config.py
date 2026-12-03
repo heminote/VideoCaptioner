@@ -125,6 +125,14 @@ class Config(QConfig):
         "LLM", "ChatGLM_API_Base", "https://open.bigmodel.cn/api/paas/v4"
     )
 
+    # 关闭时各阶段使用内置默认温度（断句 0.1 / 优化 0.2 / 翻译 1.0）
+    llm_custom_temperature = ConfigItem(
+        "LLM", "CustomTemperature", False, BoolValidator()
+    )
+    llm_temperature = RangeConfigItem(
+        "LLM", "Temperature", 0.7, RangeValidator(0.0, 2.0)
+    )
+
     # ------------------- 翻译配置 -------------------
     translator_service = OptionsConfigItem(
         "Translate",

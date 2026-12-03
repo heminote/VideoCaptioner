@@ -22,6 +22,7 @@ from ..utils.text_utils import count_words
 logger = setup_logger("subtitle_optimizer")
 
 MAX_STEPS = 3
+DEFAULT_TEMPERATURE = 0.2
 
 
 class SubtitleOptimizer:
@@ -40,6 +41,7 @@ class SubtitleOptimizer:
         model: str,
         custom_prompt: str,
         update_callback: Optional[Callable] = None,
+        temperature: Optional[float] = None,
     ):
         """初始化优化器
 
@@ -48,14 +50,15 @@ class SubtitleOptimizer:
             batch_num: 每批处理的字幕数量
             model: LLM模型名称
             custom_prompt: 自定义优化提示词
-            temperature: LLM温度参数
             update_callback: 进度更新回调函数
+            temperature: LLM温度参数，None 时使用默认值
         """
         self.thread_num = thread_num
         self.batch_num = batch_num
         self.model = model
         self.custom_prompt = custom_prompt
         self.update_callback = update_callback
+        self.temperature = DEFAULT_TEMPERATURE if temperature is None else temperature
 
         self.is_running = True
         self.executor: Optional[ThreadPoolExecutor] = None
@@ -222,7 +225,7 @@ class SubtitleOptimizer:
             response = call_llm(
                 messages=messages,
                 model=self.model,
-                temperature=0.2,
+                temperature=self.temperature,
             )
 
             result_text = response.choices[0].message.content

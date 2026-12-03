@@ -17,6 +17,8 @@ class LLMTranslator(BaseTranslator):
     """LLM 翻译器（OpenAI兼容API）"""
 
     MAX_STEPS = 3
+    DEFAULT_TEMPERATURE = 1.0
+    SINGLE_TEMPERATURE = 0.7
 
     def __init__(
         self,
@@ -27,6 +29,7 @@ class LLMTranslator(BaseTranslator):
         custom_prompt: str,
         is_reflect: bool,
         update_callback: Optional[Callable],
+        temperature: Optional[float] = None,
     ):
         super().__init__(
             thread_num=thread_num,
@@ -38,6 +41,7 @@ class LLMTranslator(BaseTranslator):
         self.model = model
         self.custom_prompt = custom_prompt
         self.is_reflect = is_reflect
+        self.temperature = temperature
 
     def _translate_chunk(
         self, subtitle_chunk: List[SubtitleProcessData]
@@ -108,7 +112,13 @@ class LLMTranslator(BaseTranslator):
         last_response_dict = None
         # llm 反馈循环
         for _ in range(self.MAX_STEPS):
-            response = call_llm(messages=messages, model=self.model)
+            response = call_llm(
+                messages=messages,
+                model=self.model,
+                temperature=(
+                    self.DEFAULT_TEMPERATURE if self.temperature is None else self.temperature
+                ),
+            )
             response_dict = json_repair.loads(
                 response.choices[0].message.content.strip()
             )
@@ -204,7 +214,9 @@ class LLMTranslator(BaseTranslator):
                         {"role": "user", "content": data.original_text},
                     ],
                     model=self.model,
-                    temperature=0.7,
+                    temperature=(
+                        self.SINGLE_TEMPERATURE if self.temperature is None else self.temperature
+                    ),
                 )
                 translated_text = response.choices[0].message.content.strip()
                 data.translated_text = translated_text

@@ -35,6 +35,7 @@ from videocaptioner.ui.common.config import cfg
 from videocaptioner.ui.common.signal_bus import signalBus
 from videocaptioner.ui.components.EditComboBoxSettingCard import EditComboBoxSettingCard
 from videocaptioner.ui.components.LineEditSettingCard import LineEditSettingCard
+from videocaptioner.ui.components.SpinBoxSettingCard import DoubleSpinBoxSettingCard
 
 
 class SettingInterface(ScrollArea):
@@ -426,6 +427,27 @@ class SettingInterface(ScrollArea):
         # 初始化显示状态
         self.__onLLMServiceChanged(self.llmServiceCard.comboBox.currentText())
 
+        # LLM 温度
+        self.llmCustomTemperatureCard = SwitchSettingCard(
+            FIF.EDIT,
+            self.tr("自定义 LLM 温度"),
+            self.tr("关闭时使用内置默认值（断句 0.1 / 优化 0.2 / 翻译 1.0）"),
+            cfg.llm_custom_temperature,
+            self.llmGroup,
+        )
+        self.llmTemperatureCard = DoubleSpinBoxSettingCard(
+            cfg.llm_temperature,
+            FIF.SETTING,
+            self.tr("LLM 温度"),
+            self.tr("应用于断句、字幕优化和大模型翻译，思考模型建议 0.6 左右"),
+            minimum=0.0,
+            maximum=2.0,
+            decimals=1,
+            step=0.1,
+            parent=self.llmGroup,
+        )
+        self.llmTemperatureCard.setEnabled(cfg.llm_custom_temperature.value)
+
     def __createASRServiceCards(self):
         """创建 Whisper API 配置卡片"""
         # 转录配置卡片
@@ -611,6 +633,8 @@ class SettingInterface(ScrollArea):
             for card in config["cards"]:
                 self.llmGroup.addSettingCard(card)
         self.llmGroup.addSettingCard(self.checkLLMConnectionCard)
+        self.llmGroup.addSettingCard(self.llmCustomTemperatureCard)
+        self.llmGroup.addSettingCard(self.llmTemperatureCard)
 
         # 将所有组添加到布局
         self.expandLayout.setSpacing(28)
@@ -645,6 +669,11 @@ class SettingInterface(ScrollArea):
 
         # 检查 LLM 连接
         self.checkLLMConnectionCard.clicked.connect(self.checkLLMConnection)
+
+        # LLM 温度开关
+        self.llmCustomTemperatureCard.checkedChanged.connect(
+            self.llmTemperatureCard.setEnabled
+        )
 
         # 检查 Whisper 连接
         self.checkWhisperConnectionCard.clicked.connect(self.checkWhisperConnection)

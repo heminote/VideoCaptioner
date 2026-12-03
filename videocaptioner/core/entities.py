@@ -645,6 +645,8 @@ class SubtitleConfig:
     target_language: Optional["TargetLanguage"] = None
     subtitle_style: Optional[str] = None
     custom_prompt_text: Optional[str] = None
+    # LLM 温度（None 表示各阶段使用默认值）
+    llm_temperature: Optional[float] = None
 
     def _mask_key(self, key: Optional[str]) -> str:
         """Mask sensitive key for display"""
@@ -686,6 +688,8 @@ class SubtitleConfig:
             lines.append(f"  Batch Size: {self.batch_size}")
 
         lines.append(f"Layout: {self.subtitle_layout.value}")
+        if self.llm_temperature is not None:
+            lines.append(f"LLM Temperature: {self.llm_temperature}")
         lines.append("=" * 48)
         return "\n".join(lines)
 

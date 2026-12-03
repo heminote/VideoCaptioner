@@ -191,6 +191,12 @@ class TaskFactory:
             target_language=cfg.target_language.value,
             # 字幕提示
             custom_prompt_text=cfg.custom_prompt_text.value,
+            # LLM 温度
+            llm_temperature=(
+                float(cfg.llm_temperature.value)
+                if cfg.llm_custom_temperature.value
+                else None
+            ),
         )
 
         task = SubtitleTask(
