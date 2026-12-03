@@ -269,6 +269,11 @@ class Config(QConfig):
     encoder_gpu = RangeConfigItem("Video", "EncoderGPU", -1, RangeValidator(-1, 15))
     # 画面区域（裁剪/遮挡），保存为 VideoAreaConfig.to_dict() 结构
     video_area = ConfigItem("Video", "VideoArea", {})
+
+    # 流程中每一步自动开始前的倒计时（秒），0 表示立即开始
+    auto_start_countdown = RangeConfigItem(
+        "Workflow", "AutoStartCountdown", 5, RangeValidator(0, 60)
+    )
     use_subtitle_style = ConfigItem("Video", "UseSubtitleStyle", False, BoolValidator())
 
     # ------------------- 字幕样式配置 -------------------

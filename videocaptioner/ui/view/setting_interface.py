@@ -42,7 +42,10 @@ from videocaptioner.ui.common.signal_bus import signalBus
 from videocaptioner.ui.components.EditComboBoxSettingCard import EditComboBoxSettingCard
 from videocaptioner.ui.components.GpuSettingCard import GpuSettingCard
 from videocaptioner.ui.components.LineEditSettingCard import LineEditSettingCard
-from videocaptioner.ui.components.SpinBoxSettingCard import DoubleSpinBoxSettingCard
+from videocaptioner.ui.components.SpinBoxSettingCard import (
+    DoubleSpinBoxSettingCard,
+    SpinBoxSettingCard,
+)
 
 
 class SettingInterface(ScrollArea):
@@ -200,6 +203,15 @@ class SettingInterface(ScrollArea):
             cfg.cache_enabled,
             self.personalGroup,
         )
+        self.autoStartCountdownCard = SpinBoxSettingCard(
+            cfg.auto_start_countdown,
+            FIF.STOP_WATCH,
+            self.tr("自动开始倒计时（秒）"),
+            self.tr("流程中每一步开始前的等待时间，可在倒计时内调整配置、暂停或取消；0 表示立即开始"),
+            minimum=0,
+            maximum=60,
+            parent=self.saveGroup,
+        )
         self.themeCard = OptionsSettingCard(
             cfg.themeMode,
             FIF.BRUSH,
@@ -276,6 +288,7 @@ class SettingInterface(ScrollArea):
 
         self.saveGroup.addSettingCard(self.savePathCard)
         self.saveGroup.addSettingCard(self.cacheEnabledCard)
+        self.saveGroup.addSettingCard(self.autoStartCountdownCard)
 
         self.personalGroup.addSettingCard(self.themeCard)
         self.personalGroup.addSettingCard(self.themeColorCard)
