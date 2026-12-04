@@ -504,6 +504,7 @@ class VideoSynthesisInterface(QWidget):
             ass_style=TaskFactory.get_ass_style(cfg.subtitle_style_name.value) if use_style else "",
             rounded_style=TaskFactory.get_rounded_style() if use_style else None,
             show_subtitles=not cfg.soft_subtitle.value,
+            band=TaskFactory.get_subtitle_band(),
             parent=self.window(),
         )
         if dialog.exec():

@@ -168,6 +168,27 @@ class SubtitleRenderModeEnum(Enum):
     ROUNDED_BG = "圆角背景"  # Pillow 圆角矩形背景
 
 
+class SubtitlePositionEnum(Enum):
+    """硬字幕位置"""
+
+    OVERLAY = "画面内（叠加）"
+    BAND = "视频下方（独立区域）"
+
+
+@dataclass
+class SubtitleBandConfig:
+    """在视频画面下方增加独立的字幕区域（画布变高，画面本身不被遮挡）"""
+
+    enabled: bool = False
+    # 字幕区域高度占视频画面高度的百分比；0 表示按字幕内容自动计算
+    height_percent: int = 0
+
+    def describe(self) -> str:
+        if not self.enabled:
+            return "Overlay"
+        return f"Band below video ({'auto' if self.height_percent <= 0 else f'{self.height_percent}%'})"
+
+
 class VideoEncoderEnum(Enum):
     """视频编码器"""
 
@@ -847,6 +868,8 @@ class SynthesisConfig:
     video_area: VideoAreaConfig = field(default_factory=VideoAreaConfig)
     # 输出片段（只合成视频的一段）
     trim: VideoTrim = field(default_factory=VideoTrim)
+    # 字幕位置：画面内叠加 / 画面下方独立区域（仅硬字幕）
+    subtitle_band: SubtitleBandConfig = field(default_factory=SubtitleBandConfig)
     # 字幕样式配置
     ass_style: str = ""  # ASS 样式字符串
     rounded_style: Optional[dict] = None  # 圆角背景样式配置
@@ -867,6 +890,8 @@ class SynthesisConfig:
                 lines.append(f"Encoder: {self.video_encoder.value} (GPU: {gpu})")
             lines.append(f"Video Area: {self.video_area.describe()}")
             lines.append(f"Trim: {self.trim.describe()}")
+            if not self.soft_subtitle:
+                lines.append(f"Subtitle Position: {self.subtitle_band.describe()}")
         lines.append("=" * 44)
         return "\n".join(lines)
 

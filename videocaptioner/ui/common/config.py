@@ -23,6 +23,7 @@ from videocaptioner.core.entities import (
     FasterWhisperModelEnum,
     LLMServiceEnum,
     SubtitleLayoutEnum,
+    SubtitlePositionEnum,
     SubtitleRenderModeEnum,
     TranscribeLanguageEnum,
     TranscribeModelEnum,
@@ -294,6 +295,19 @@ class Config(QConfig):
         SubtitleRenderModeEnum.ROUNDED_BG,
         OptionsValidator(SubtitleRenderModeEnum),
         EnumSerializer(SubtitleRenderModeEnum),
+    )
+
+    # 字幕位置：画面内叠加 / 画面下方独立区域（字幕带）
+    subtitle_position = OptionsConfigItem(
+        "SubtitleStyle",
+        "Position",
+        SubtitlePositionEnum.OVERLAY,
+        OptionsValidator(SubtitlePositionEnum),
+        EnumSerializer(SubtitlePositionEnum),
+    )
+    # 字幕带高度（占画面高度的百分比），0 = 自动
+    subtitle_band_height = RangeConfigItem(
+        "SubtitleStyle", "BandHeightPercent", 0, RangeValidator(0, 60)
     )
 
     # 圆角背景模式配置

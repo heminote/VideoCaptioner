@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Optional
 
 from ..entities import (
     AudioStreamInfo,
+    SubtitleBandConfig,
     SubtitleLayoutEnum,
     SubtitleRenderModeEnum,
     VideoAreaConfig,
@@ -589,6 +590,7 @@ def add_subtitles_with_style(
     encoder_gpu: int = -1,
     video_area: Optional[VideoAreaConfig] = None,
     trim: Optional[VideoTrim] = None,
+    subtitle_band: Optional[SubtitleBandConfig] = None,
 ) -> None:
     """
     根据渲染模式选择合成方式
@@ -608,6 +610,7 @@ def add_subtitles_with_style(
         encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
         video_area: 画面区域处理（遮挡/裁剪）
         trim: 只输出视频的一段
+        subtitle_band: 字幕放在画面下方的独立区域
     """
 
     if render_mode == SubtitleRenderModeEnum.ROUNDED_BG:
@@ -625,6 +628,7 @@ def add_subtitles_with_style(
             encoder_gpu=encoder_gpu,
             video_area=video_area,
             trim=trim,
+            subtitle_band=subtitle_band,
         )
     else:
         # ASS 样式模式
@@ -641,4 +645,5 @@ def add_subtitles_with_style(
             encoder_gpu=encoder_gpu,
             video_area=video_area,
             trim=trim,
+            subtitle_band=subtitle_band,
         )

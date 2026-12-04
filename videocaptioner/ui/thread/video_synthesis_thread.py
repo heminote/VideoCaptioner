@@ -102,6 +102,7 @@ class VideoSynthesisThread(QThread):
                     encoder_gpu=config.encoder_gpu,
                     video_area=config.video_area,
                     trim=config.trim,
+                    subtitle_band=config.subtitle_band,
                 )
 
             self.progress.emit(100, self.tr("合成完成"))

@@ -22,7 +22,12 @@ from qfluentwidgets import FluentIcon as FIF
 
 from videocaptioner.config import ASSETS_PATH, SUBTITLE_STYLE_PATH
 from videocaptioner.core.constant import INFOBAR_DURATION_SUCCESS, INFOBAR_DURATION_WARNING
-from videocaptioner.core.entities import SubtitleLayoutEnum, SubtitleRenderModeEnum
+from videocaptioner.core.entities import (
+    SubtitleBandConfig,
+    SubtitleLayoutEnum,
+    SubtitlePositionEnum,
+    SubtitleRenderModeEnum,
+)
 from videocaptioner.core.subtitle import get_builtin_fonts, render_ass_preview, render_preview
 from videocaptioner.core.subtitle.style_manager import StyleMode
 from videocaptioner.core.subtitle.styles import RoundedBgStyle
@@ -72,8 +77,10 @@ class AssPreviewThread(QThread):
         bg_image_path: str,
         width: Optional[int] = None,
         height: Optional[int] = None,
+        band: Optional[SubtitleBandConfig] = None,
     ):
         super().__init__()
+        self.band = band
         self.preview_text = preview_text
         self.width = width
         self.height = height
@@ -87,6 +94,7 @@ class AssPreviewThread(QThread):
             bg_image_path=self.bg_image_path,
             width=self.width,
             height=self.height,
+            band=self.band,
         )
         self.previewReady.emit(preview_path)
 
@@ -103,8 +111,10 @@ class RoundedBgPreviewThread(QThread):
         width: Optional[int] = None,
         height: Optional[int] = None,
         bg_image_path: Optional[str] = None,
+        band: Optional[SubtitleBandConfig] = None,
     ):
         super().__init__()
+        self.band = band
         self.primary_text = preview_text[0]
         self.secondary_text = preview_text[1] or ""
         self.width = width
@@ -120,6 +130,7 @@ class RoundedBgPreviewThread(QThread):
             height=self.height,
             style=self.style,
             bg_image_path=self.bg_image_path,
+            band=self.band,
         )
         self.previewReady.emit(preview_path)
 
@@ -244,6 +255,21 @@ class SubtitleStyleInterface(QWidget):
             self.tr("字幕排布"),
             self.tr("设置主字幕和副字幕的显示方式"),
             texts=["译文在上", "原文在上", "仅译文", "仅原文"],
+        )
+
+        # 字幕位置：画面内叠加 / 画面下方独立区域
+        self.positionCard = ComboBoxSettingCard(
+            FIF.LAYOUT,  # type: ignore
+            self.tr("字幕位置"),
+            self.tr("下方区域会让画面变高，仅硬字幕"),
+            texts=[e.value for e in SubtitlePositionEnum],
+        )
+        self.bandHeightCard = SpinBoxSettingCard(
+            FIF.FIT_PAGE,  # type: ignore
+            self.tr("字幕区域高度 (%)"),
+            self.tr("占画面高度百分比，0 = 自动"),
+            minimum=0,
+            maximum=60,
         )
 
         # ASS 模式 - 垂直间距
@@ -458,6 +484,8 @@ class SubtitleStyleInterface(QWidget):
         # 通用设置
         self.layoutGroup.addSettingCard(self.renderModeCard)
         self.layoutGroup.addSettingCard(self.layoutCard)
+        self.layoutGroup.addSettingCard(self.positionCard)
+        self.layoutGroup.addSettingCard(self.bandHeightCard)
         self.layoutGroup.addSettingCard(self.assVerticalSpacingCard)
 
         # ASS 样式卡片
@@ -528,6 +556,11 @@ class SubtitleStyleInterface(QWidget):
 
         # 设置字幕排布
         self.layoutCard.comboBox.setCurrentText(cfg.subtitle_layout.value.value)
+
+        # 字幕位置
+        self.positionCard.comboBox.setCurrentText(cfg.subtitle_position.value.value)
+        self.bandHeightCard.spinBox.setValue(int(cfg.subtitle_band_height.value))
+        self.bandHeightCard.setEnabled(cfg.subtitle_position.value == SubtitlePositionEnum.BAND)
 
         # 设置字幕样式
         self.styleNameComboBox.comboBox.setCurrentText(cfg.get(cfg.subtitle_style_name))
@@ -610,6 +643,10 @@ class SubtitleStyleInterface(QWidget):
                 SubtitleLayoutEnum(self.layoutCard.comboBox.currentText()),
             )
         )
+        # 字幕位置（通用设置）
+        self.positionCard.currentTextChanged.connect(self.onSubtitlePositionChanged)
+        self.bandHeightCard.spinBox.valueChanged.connect(self.onBandHeightChanged)
+
         # ASS 模式 - 垂直间距
         self.assVerticalSpacingCard.spinBox.valueChanged.connect(
             self.onAssSettingChanged
@@ -687,6 +724,23 @@ class SubtitleStyleInterface(QWidget):
     def on_open_style_folder_clicked(self):
         """打开样式文件夹"""
         open_folder(str(SUBTITLE_STYLE_PATH))
+
+    def onSubtitlePositionChanged(self, text: str):
+        position = SubtitlePositionEnum(text)
+        cfg.set(cfg.subtitle_position, position)
+        self.bandHeightCard.setEnabled(position == SubtitlePositionEnum.BAND)
+        self.updatePreview()
+
+    def onBandHeightChanged(self, value: int):
+        cfg.set(cfg.subtitle_band_height, int(value))
+        self.updatePreview()
+
+    def _currentBand(self) -> SubtitleBandConfig:
+        return SubtitleBandConfig(
+            enabled=SubtitlePositionEnum(self.positionCard.comboBox.currentText())
+            == SubtitlePositionEnum.BAND,
+            height_percent=self.bandHeightCard.spinBox.value(),
+        )
 
     def on_subtitle_layout_changed(self, layout: str):
         layout_enum = SubtitleLayoutEnum(layout)
@@ -960,6 +1014,7 @@ class SubtitleStyleInterface(QWidget):
                 preview_text=(main_text, sub_text),
                 style=style,
                 bg_image_path=str(path),
+                band=self._currentBand(),
             )
         else:
             # ASS 样式模式（样式720P基准，由渲染层自动缩放）
@@ -968,6 +1023,7 @@ class SubtitleStyleInterface(QWidget):
                 preview_text=(main_text, sub_text),
                 style_str=style_str,
                 bg_image_path=str(path),
+                band=self._currentBand(),
             )
 
         self.preview_thread.previewReady.connect(self.onPreviewReady)

@@ -123,6 +123,27 @@ def build_area_graph(
     return ";".join(graph)
 
 
+def build_band_graph(width: int, video_h: int, band_h: int, in_label: str = "", out_label: str = "") -> str:
+    """在画面下方拼接字幕带：取画面中部放大裁切为字幕带大小，模糊并压暗作为背景"""
+    radius = max(1, min(40, band_h // 4 - 1, width // 4 - 1))
+    return (
+        f"{in_label}split[bandm][bandb];"
+        f"[bandb]scale={width}:{band_h}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{band_h},boxblur={radius}:2,"
+        f"drawbox=x=0:y=0:w=iw:h=ih:color=black@0.35:t=fill[bandbg];"
+        f"[bandm][bandbg]vstack{out_label}"
+    )
+
+
+def chain_graphs(first: str, second: str) -> str:
+    """串联两个无标签的单输入单输出滤镜图"""
+    if not first:
+        return second
+    if not second:
+        return first
+    return f"{first},{second}"
+
+
 def trim_input_args(trim: Optional[VideoTrim]) -> List[str]:
     """片段截取的输入参数（需放在对应 -i 之前，输出时间戳从 0 开始）"""
     if trim is None or not trim.is_active:

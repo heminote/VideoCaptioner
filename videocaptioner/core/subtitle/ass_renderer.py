@@ -5,12 +5,13 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 from PIL import Image
 
 from videocaptioner.config import CACHE_PATH, FONTS_PATH, RESOURCE_PATH
 from videocaptioner.core.entities import (
+    SubtitleBandConfig,
     SubtitleLayoutEnum,
     VideoAreaConfig,
     VideoEncoderEnum,
@@ -26,6 +27,8 @@ from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.video_filters import (
     CLEAN_METADATA_ARGS,
     build_area_graph,
+    build_band_graph,
+    chain_graphs,
     output_size,
     probe_display_size,
     probe_duration,
@@ -35,6 +38,13 @@ from videocaptioner.core.utils.video_filters import (
 )
 
 from .ass_utils import auto_wrap_ass_file
+from .band import (
+    ass_band_layout,
+    ass_texts_for_layout,
+    blurred_band_image,
+    is_band_active,
+    set_ass_margin_v,
+)
 
 if TYPE_CHECKING:
     from videocaptioner.core.asr.asr_data import ASRData
@@ -102,6 +112,7 @@ def render_ass_preview(
     width: Optional[int] = None,
     height: Optional[int] = None,
     reference_height: int = 720,
+    band: Optional[SubtitleBandConfig] = None,
 ) -> str:
     """
     生成 ASS 样式字幕预览图
@@ -113,6 +124,7 @@ def render_ass_preview(
         width: 图片宽度（None=从bg_image_path自动获取）
         height: 图片高度（None=从bg_image_path自动获取）
         reference_height: 参考高度（固定720P）
+        band: 字幕带配置（启用时在背景图下方拼接模糊字幕区域）
     Returns:
         生成的预览图路径
     """
@@ -130,6 +142,20 @@ def render_ass_preview(
 
     original_text, translate_text = preview_text
 
+    # 字幕带：背景图下方拼接模糊区域，字号按原图高度缩放
+    canvas_height, margin_v, band_bg_path = height, None, None
+    if is_band_active(band) and Path(bg_image_path).exists():
+        style_str, band_h, margin_v = ass_band_setup(
+            [(original_text, translate_text or "")], style_str, width, height, band, reference_height  # type: ignore[arg-type]
+        )
+        with Image.open(bg_image_path) as img:
+            padded = blurred_band_image(img.convert("RGB").resize((width, height)), band_h)
+        fd, band_bg_path = tempfile.mkstemp(suffix=".png", prefix="VideoCaptioner_band_")
+        os.close(fd)
+        padded.save(band_bg_path)
+        bg_image_path = band_bg_path
+        canvas_height = height + band_h
+
     # 构建对话行
     if translate_text:
         dialogue = [
@@ -141,19 +167,14 @@ def render_ass_preview(
             f"Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{original_text}"
         ]
 
-    # 生成 ASS 内容
-    ass_content = ASS_TEMPLATE.format(
-        style_str=style_str,
-        dialogue=os.linesep.join(dialogue),
-        video_width=width,
-        video_height=height,
-    )
-
-    # 从 ASS 内容中提取参考高度，根据图片高度自动缩放样式
+    # 根据图片高度自动缩放样式
     scale_factor = height / reference_height
     style_str = _scale_ass_style(style_str, scale_factor)
+    if margin_v is not None:
+        style_str = set_ass_margin_v(style_str, margin_v)
+    height = canvas_height
 
-    # 重新生成缩放后的 ASS 内容
+    # 生成缩放后的 ASS 内容
     ass_content = ASS_TEMPLATE.format(
         style_str=style_str,
         dialogue=os.linesep.join(dialogue),
@@ -241,6 +262,8 @@ def render_ass_preview(
         Path(temp_ass_path).unlink(missing_ok=True)
         if processed_ass != temp_ass_path:
             Path(processed_ass).unlink(missing_ok=True)
+        if band_bg_path:
+            Path(band_bg_path).unlink(missing_ok=True)
 
 
 def _get_video_resolution(video_path: str) -> Tuple[int, int]:
@@ -273,14 +296,23 @@ def build_ass_subtitle_file(
     width: int,
     height: int,
     reference_height: int = 720,
+    scale_height: Optional[int] = None,
+    margin_v: Optional[int] = None,
 ) -> Tuple[str, str]:
     """生成按画面尺寸缩放并自动换行的临时 ASS 文件
+
+    Args:
+        width/height: 画布尺寸（ASS PlayRes）
+        scale_height: 样式缩放依据的画面高度，默认等于 height（字幕带模式下画布比画面高）
+        margin_v: 覆盖缩放后样式的 MarginV（像素）
 
     Returns:
         (原始临时文件路径, 处理后的文件路径)，两者都需由调用方删除
     """
-    scale_factor = height / reference_height
+    scale_factor = (scale_height or height) / reference_height
     style_str = _scale_ass_style(style_str, scale_factor)
+    if margin_v is not None:
+        style_str = set_ass_margin_v(style_str, margin_v)
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".ass", delete=False, encoding="utf-8"
     ) as temp_file:
@@ -304,6 +336,34 @@ def ass_filter(ass_path: str) -> str:
     return f"ass='{subtitle_path_escaped}':fontsdir='{fonts_dir_escaped}'"
 
 
+def ass_band_setup(
+    texts: List[Tuple[str, str]],
+    style_str: str,
+    width: int,
+    video_h: int,
+    band: SubtitleBandConfig,
+    reference_height: int = 720,
+) -> Tuple[str, int, int]:
+    """字幕带模式的 ASS 参数。
+
+    Args:
+        texts: 每条字幕的 (Default 文本, Secondary 文本)
+
+    Returns:
+        (使用的样式字符串, 字幕带高度, MarginV)
+    """
+    style_str = style_str or _default_ass_style()
+    scaled = _scale_ass_style(style_str, video_h / reference_height)
+    band_h, pad = ass_band_layout(texts, scaled, width, video_h, band)
+    return style_str, band_h, pad
+
+
+def _default_ass_style() -> str:
+    from videocaptioner.core.asr.asr_data import DEFAULT_ASS_STYLE
+
+    return DEFAULT_ASS_STYLE
+
+
 def render_ass_video(
     video_path: str,
     asr_data: "ASRData",
@@ -318,6 +378,7 @@ def render_ass_video(
     encoder_gpu: int = -1,
     video_area: Optional[VideoAreaConfig] = None,
     trim: Optional[VideoTrim] = None,
+    subtitle_band: Optional[SubtitleBandConfig] = None,
 ) -> None:
     """
     渲染 ASS 样式字幕到视频（硬字幕）
@@ -336,6 +397,7 @@ def render_ass_video(
         encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
         video_area: 画面区域处理（遮挡/裁剪），在绘制字幕前应用
         trim: 只输出视频的一段，字幕会相应平移
+        subtitle_band: 在画面下方增加独立字幕区域（画布变高）
     """
     # 检查字幕数据是否为空
     if not asr_data or not asr_data.segments:
@@ -355,8 +417,20 @@ def render_ass_video(
     if area_graph:
         logger.info(f"Video area: {video_area.describe()} -> {width}x{height}")  # type: ignore[union-attr]
 
+    # 字幕带：画布在画面下方加高，字幕底部对齐在字幕带内，字号仍按画面高度缩放
+    canvas_height, margin_v = height, None
+    if is_band_active(subtitle_band):
+        texts = [ass_texts_for_layout(s.text, s.translated_text, layout) for s in asr_data.segments]
+        style_str, band_h, margin_v = ass_band_setup(
+            texts, style_str, width, height, subtitle_band, reference_height  # type: ignore[arg-type]
+        )
+        canvas_height = height + band_h
+        area_graph = chain_graphs(area_graph, build_band_graph(width, height, band_h))
+        logger.info(f"Subtitle band: {band_h}px below video -> {width}x{canvas_height}")
+
     temp_ass_path, processed_subtitle = build_ass_subtitle_file(
-        asr_data, style_str, layout, width, height, reference_height
+        asr_data, style_str, layout, width, canvas_height, reference_height,
+        scale_height=height, margin_v=margin_v,
     )
     try:
         # 构建 FFmpeg Command

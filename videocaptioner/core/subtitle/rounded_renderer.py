@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 from PIL import Image, ImageDraw
 
 from videocaptioner.core.entities import (
+    SubtitleBandConfig,
     SubtitleLayoutEnum,
     VideoAreaConfig,
     VideoEncoderEnum,
@@ -27,6 +28,8 @@ from videocaptioner.core.utils.logger import setup_logger
 from videocaptioner.core.utils.video_filters import (
     CLEAN_METADATA_ARGS,
     build_area_graph,
+    build_band_graph,
+    chain_graphs,
     output_size,
     probe_display_size,
     trim_asr_data,
@@ -34,6 +37,7 @@ from videocaptioner.core.utils.video_filters import (
     trimmed_duration,
 )
 
+from .band import blurred_band_image, is_band_active, rounded_band_layout
 from .font_utils import FontType, get_font
 from .styles import RoundedBgStyle
 from .text_utils import hex_to_rgba, wrap_text
@@ -151,6 +155,40 @@ def render_text_block(
     return bg_height
 
 
+def _layout_block(primary_text: str, secondary_text: str, width: int, style: RoundedBgStyle):
+    """换行并计算字幕块高度，返回 (font, 主文本行, 副文本行, 总高度, 主副间距)"""
+    font = get_font(style.font_size, style.font_name)
+
+    # 换行处理（额外留 10% 边距防止文字贴边）
+    extra_margin = int(width * 0.1)
+    primary_lines = (
+        wrap_text(primary_text, font, width, style.padding_h, extra_margin=extra_margin)
+        if primary_text
+        else []
+    )
+    secondary_lines = (
+        wrap_text(secondary_text, font, width, style.padding_h, extra_margin=extra_margin)
+        if secondary_text
+        else []
+    )
+
+    def calc_block_height(lines: List[str]) -> float:
+        if not lines:
+            return 0
+        bbox = font.getbbox("测试Ag")
+        line_h = bbox[3] - bbox[1]
+        return line_h * len(lines) + style.line_spacing * (len(lines) - 1) + style.padding_v * 2
+
+    gap = style.line_spacing if primary_lines and secondary_lines else 0
+    total_height = calc_block_height(primary_lines) + gap + calc_block_height(secondary_lines)
+    return font, primary_lines, secondary_lines, total_height, gap
+
+
+def measure_rounded_block(primary_text: str, secondary_text: str, width: int, style: RoundedBgStyle) -> float:
+    """字幕块（含背景内边距）的总高度"""
+    return _layout_block(primary_text, secondary_text, width, style)[3]
+
+
 def render_subtitle_image(
     primary_text: str,
     secondary_text: str,
@@ -173,35 +211,10 @@ def render_subtitle_image(
     """
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
-    font = get_font(style.font_size, style.font_name)
-
-    # 换行处理（额外留 40px 边距防止文字贴边）
-    extra_margin = int(width * 0.1)
-    primary_lines = (
-        wrap_text(primary_text, font, width, style.padding_h, extra_margin=extra_margin)
-        if primary_text
-        else []
+    font, primary_lines, secondary_lines, total_height, gap = _layout_block(
+        primary_text, secondary_text, width, style
     )
-    secondary_lines = (
-        wrap_text(secondary_text, font, width, style.padding_h, extra_margin=extra_margin)
-        if secondary_text
-        else []
-    )
-
     center_x = width // 2
-
-    # 计算总高度
-    def calc_block_height(lines: List[str]) -> float:
-        if not lines:
-            return 0
-        bbox = font.getbbox("测试Ag")
-        line_h = bbox[3] - bbox[1]
-        return line_h * len(lines) + style.line_spacing * (len(lines) - 1) + style.padding_v * 2
-
-    primary_height = calc_block_height(primary_lines)
-    secondary_height = calc_block_height(secondary_lines)
-    gap = style.line_spacing if primary_lines and secondary_lines else 0
-    total_height = primary_height + gap + secondary_height
 
     # 从底部计算起始位置
     bottom_y = height - style.margin_bottom
@@ -226,6 +239,7 @@ def render_preview(
     style: Optional[RoundedBgStyle] = None,
     bg_image_path: Optional[str] = None,
     reference_height: int = 720,
+    band: Optional[SubtitleBandConfig] = None,
 ) -> str:
     """
     渲染圆角背景字幕预览图
@@ -277,7 +291,13 @@ def render_preview(
         )
 
     # 渲染字幕并叠加
-    subtitle_img = render_subtitle_image(primary_text, secondary_text, width, height, style)
+    canvas_height = height
+    if is_band_active(band):
+        band_h, pad = rounded_band_layout([(primary_text, secondary_text)], style, width, height, band)  # type: ignore[arg-type]
+        background = blurred_band_image(background, band_h)
+        style = replace(style, margin_bottom=pad)
+        canvas_height = height + band_h
+    subtitle_img = render_subtitle_image(primary_text, secondary_text, width, canvas_height, style)
     background.paste(subtitle_img, (0, 0), subtitle_img)
 
     # 保存到临时目录
@@ -300,6 +320,7 @@ def render_rounded_video(
     encoder_gpu: int = -1,
     video_area: Optional[VideoAreaConfig] = None,
     trim: Optional[VideoTrim] = None,
+    subtitle_band: Optional[SubtitleBandConfig] = None,
 ) -> None:
     """
     渲染圆角背景字幕到视频（分批overlay方案）
@@ -321,6 +342,7 @@ def render_rounded_video(
         encoder_gpu: NVENC 使用的 GPU 序号，-1 为自动
         video_area: 画面区域处理（遮挡/裁剪），在叠加字幕前应用
         trim: 只输出视频的一段，字幕会相应平移
+        subtitle_band: 在画面下方增加独立字幕区域（画布变高）
     """
     # 检查字幕数据
     if not asr_data or not asr_data.segments:
@@ -353,11 +375,21 @@ def render_rounded_video(
     if display:
         src_width, src_height = display
     width, height = output_size(video_area, src_width, src_height)
-    area_graph = build_area_graph(video_area, src_width, src_height, "[0:v]", "[base]")
-    if area_graph:
-        logger.info(f"Video area: {video_area.describe()} -> {width}x{height}")  # type: ignore[union-attr]
-
     style = scaled_rounded_style(rounded_style, layout, height, reference_height)
+
+    # 字幕带：画布在画面下方加高，字幕底部对齐在字幕带内
+    canvas_height = height
+    pre_graph = build_area_graph(video_area, src_width, src_height)
+    if is_band_active(subtitle_band):
+        texts = [layout_texts(seg.text, seg.translated_text, layout) for seg in asr_data.segments]
+        band_h, pad = rounded_band_layout(texts, style, width, height, subtitle_band)  # type: ignore[arg-type]
+        style = replace(style, margin_bottom=pad)
+        canvas_height = height + band_h
+        pre_graph = chain_graphs(pre_graph, build_band_graph(width, height, band_h))
+        logger.info(f"Subtitle band: {band_h}px below video -> {width}x{canvas_height}")
+    area_graph = f"[0:v]{pre_graph}[base]" if pre_graph else ""
+    if video_area is not None and video_area.is_active:
+        logger.info(f"Video area: {video_area.describe()} -> {width}x{height}")
 
     with tempfile.TemporaryDirectory(prefix="rounded_subtitle_") as temp_dir:
         temp_path = Path(temp_dir)
@@ -370,7 +402,7 @@ def render_rounded_video(
             primary, secondary = layout_texts(seg.text, seg.translated_text, layout)
 
             # 渲染字幕图片
-            img = render_subtitle_image(primary, secondary, width, height, style)
+            img = render_subtitle_image(primary, secondary, width, canvas_height, style)
             png_path = temp_path / f"subtitle_{i:06d}.png"
             img.save(png_path, "PNG")
 

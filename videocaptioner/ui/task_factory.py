@@ -7,7 +7,9 @@ from videocaptioner.core.entities import (
     LANGUAGES,
     FullProcessTask,
     LLMServiceEnum,
+    SubtitleBandConfig,
     SubtitleConfig,
+    SubtitlePositionEnum,
     SubtitleTask,
     SynthesisConfig,
     SynthesisTask,
@@ -213,6 +215,13 @@ class TaskFactory:
         return task
 
     @staticmethod
+    def get_subtitle_band() -> SubtitleBandConfig:
+        return SubtitleBandConfig(
+            enabled=cfg.subtitle_position.value == SubtitlePositionEnum.BAND,
+            height_percent=int(cfg.subtitle_band_height.value),
+        )
+
+    @staticmethod
     def create_synthesis_task(
         video_path: str,
         subtitle_path: str,
@@ -237,6 +246,7 @@ class TaskFactory:
             subtitle_layout=cfg.subtitle_layout.value,
             ass_style=TaskFactory.get_ass_style(cfg.subtitle_style_name.value) if use_style else "",
             rounded_style=TaskFactory.get_rounded_style() if use_style else None,
+            subtitle_band=TaskFactory.get_subtitle_band(),
         )
 
         task = SynthesisTask(

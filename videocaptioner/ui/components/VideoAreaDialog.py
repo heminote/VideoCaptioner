@@ -315,9 +315,11 @@ class VideoAreaDialog(MessageBoxBase):
         ass_style: str = "",
         rounded_style: Optional[dict] = None,
         show_subtitles: bool = True,
+        band=None,
         parent=None,
     ):
         super().__init__(parent)
+        self.band = band
         self.video_path = video_path
         self.subtitle_path = subtitle_path
         self.render_mode = render_mode
@@ -703,7 +705,7 @@ class VideoAreaDialog(MessageBoxBase):
             ok = render_area_preview(
                 self.video_path, t, out, area, asr_data, self.render_mode,
                 ass_style=self.ass_style, rounded_style=self.rounded_style,
-                show_subtitles=self.show_subtitles, **kwargs,
+                show_subtitles=self.show_subtitles, band=self.band, **kwargs,
             )
             return out if ok else ""
 
