@@ -92,15 +92,18 @@ def get_font(size: int, font_name: str = "") -> FontType:
         except (OSError, IOError):
             logger.warning(f"Cannot load font '{font_name}', using fallback")
 
-    fallback_fonts = [f["name"] for f in get_builtin_fonts()]
+    fallback_fonts = [f["path"] for f in get_builtin_fonts()]
     fallback_fonts.extend(
         [
             "PingFang SC",
             "Hiragino Sans GB",
             "Microsoft YaHei",
+            "msyh.ttc",
             "SimHei",
+            "simhei.ttf",
             "Arial Unicode MS",
             "Arial",
+            "arial.ttf",
             "Helvetica",
         ]
     )
